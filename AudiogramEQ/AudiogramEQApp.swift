@@ -2,7 +2,7 @@
 //  AudiogramEQApp.swift
 //  AudiogramEQ
 //
-//  Created by Tim Cornelissen on 1/10/26.
+//  Hearing Loss EQ Optimizer for Roon
 //
 
 import SwiftUI
@@ -12,6 +12,11 @@ struct AudiogramEQApp: App {
     var body: some Scene {
         WindowGroup {
             ContentView()
+        }
+        .windowStyle(.automatic)
+        .defaultSize(width: 1100, height: 700)
+        .commands {
+            CommandGroup(replacing: .newItem) { }
         }
     }
 }
