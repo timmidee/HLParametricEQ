@@ -115,9 +115,10 @@ struct EQChartView: View {
         let earData = viewModel.currentEarData
         let boosts = viewModel.currentBoosts
 
-        return zip(earData.frequencies, boosts).map {
-            ChartPoint(logFreq: log10d($0), gain: $1, series: "target")
-        }
+        // Filter out negative gains (negative = "no data for this frequency")
+        return zip(earData.frequencies, boosts)
+            .filter { $0.1 >= 0 }
+            .map { ChartPoint(logFreq: log10d($0.0), gain: $0.1, series: "target") }
     }
 
     private var combinedLineData: [ChartPoint] {
@@ -135,8 +136,8 @@ struct EQChartView: View {
     }
 
     private var yAxisDomain: ClosedRange<Double> {
-        // Use live compensation values
-        let maxTarget = viewModel.currentBoosts.max() ?? 0
+        // Use live compensation values (filter out negative = "no data")
+        let maxTarget = viewModel.currentBoosts.filter { $0 >= 0 }.max() ?? 0
         let maxResponse = viewModel.currentResult?.peakGain ?? 0
 
         let upperBound = max(maxTarget, maxResponse) + 3

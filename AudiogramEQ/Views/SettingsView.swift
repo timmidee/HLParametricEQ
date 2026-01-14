@@ -50,32 +50,11 @@ struct SettingsView: View {
                             viewModel.settingsChanged()
                         }
                     ),
-                    in: 4...16,
+                    in: 2...16,
                     step: 1
                 )
 
                 Text("More filters = more precise, but harder to enter in Roon")
-                    .font(.caption)
-                    .foregroundStyle(.tertiary)
-            }
-
-            // Strategy
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Reduction Strategy")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-
-                Picker("Strategy", selection: $viewModel.audiogram.settings.strategy) {
-                    ForEach(FilterReductionStrategy.allCases) { strategy in
-                        Text(strategy.displayName).tag(strategy)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .onChange(of: viewModel.audiogram.settings.strategy) {
-                    viewModel.settingsChanged()
-                }
-
-                Text(viewModel.audiogram.settings.strategy.description)
                     .font(.caption)
                     .foregroundStyle(.tertiary)
             }

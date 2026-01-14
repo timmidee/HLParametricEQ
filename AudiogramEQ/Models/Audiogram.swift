@@ -67,34 +67,6 @@ enum CompensationMethod: String, Codable, CaseIterable, Identifiable {
     }
 }
 
-/// Filter reduction strategy
-enum FilterReductionStrategy: String, Codable, CaseIterable, Identifiable {
-    case priority   // Keep highest magnitude corrections
-    case merge      // Average nearby frequencies
-    case smooth     // Fit smooth curve through points
-
-    var id: String { rawValue }
-
-    var displayName: String {
-        switch self {
-        case .priority: return "Priority"
-        case .merge: return "Merge"
-        case .smooth: return "Smooth"
-        }
-    }
-
-    var description: String {
-        switch self {
-        case .priority:
-            return "Keeps the most significant corrections first"
-        case .merge:
-            return "Averages nearby frequency points together"
-        case .smooth:
-            return "Fits a smooth curve through all points"
-        }
-    }
-}
-
 /// Frequency-dependent ratios for frequency-aware compensation
 struct FrequencyRatios: Codable, Equatable {
     var lowFreqHz: Double       // Boundary for low frequencies
@@ -120,13 +92,13 @@ struct FrequencyRatios: Codable, Equatable {
 struct OptimizationSettings: Codable, Equatable {
     var compensationMethod: CompensationMethod
     var maxFilters: Int                    // 4-20, typically 8
-    var strategy: FilterReductionStrategy
+    // var strategy: FilterReductionStrategy
     var frequencyRatios: FrequencyRatios   // For frequency_aware method
 
     static let `default` = OptimizationSettings(
         compensationMethod: .frequencyAware,
         maxFilters: 8,
-        strategy: .smooth,
+        // strategy: .smooth,
         frequencyRatios: .default
     )
 }

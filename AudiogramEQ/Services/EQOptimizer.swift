@@ -10,10 +10,24 @@ import Foundation
 /// EQ optimization engine
 actor EQOptimizer {
 
+    /// Optimization stage for two-stage approach
+    private enum OptimizationStage {
+        case shelfOnly      // Stage 1: Only optimize shelf gains
+        case full           // Stage 2: Optimize all parameters (bells + shelves with movable freq/Q)
+    }
+
+    /// Stage 1 optimization results (used as warm start for Stage 2)
+    private struct Stage1Result {
+        let shelfGains: [Double]
+        let shelfFreqs: [Double]  // Fixed in Stage 1, passed to Stage 2
+        let shelfQs: [Double]     // Fixed in Stage 1, passed to Stage 2
+    }
+
     // Constants
     private let sampleRate: Double = 48000
     private let freqMin: Double = 20
     private let freqMax: Double = 22000
+    private let shelfConstraintWeight: Double = 10.0  // Force shelves through audiogram endpoints
 
     // Evaluation frequencies (log-spaced)
     private lazy var evalFrequencies: [Double] = {
@@ -32,15 +46,296 @@ actor EQOptimizer {
         settings: OptimizationSettings
     ) async throws -> EQResult {
 
-        // 1. Smart filter selection
-        let (bells, shelves) = FilterSelection.selectFilters(
-            frequencies: targetFrequencies,
-            gains: targetGains,
-            maxFilters: settings.maxFilters,
-            strategy: settings.strategy
+        // Filter out points with negative gain (negative = "no data for this frequency")
+        let validIndices = targetGains.enumerated().filter { $0.element >= 0 }.map { $0.offset }
+        let filteredFrequencies = validIndices.map { targetFrequencies[$0] }
+        let filteredGains = validIndices.map { targetGains[$0] }
+
+        // Stage 1 setup: Create 2 shelf filters at starting frequencies
+        // Gains FIXED to anchor points (20Hz and 22kHz) - only Q and freq optimized in Stage 1
+        let lowShelfFreq = 250.0
+        let highShelfFreq = 6000.0
+        let lowShelfGain = filteredGains.first ?? 0   // 20Hz anchor
+        let highShelfGain = filteredGains.last ?? 0   // 22kHz anchor
+
+        let shelves: [(freq: Double, gain: Double, q: Double, type: String)] = [
+            (freq: lowShelfFreq, gain: lowShelfGain, q: 0.7, type: "low"),
+            (freq: highShelfFreq, gain: highShelfGain, q: 0.7, type: "high")
+        ]
+        
+        
+
+        // Stage 1: Optimize ONLY the 2 shelf filters (no bells)
+        let stage1Result = try await optimizeSingleStage(
+            bells: [],  // No bells in Stage 1!
+            shelves: shelves,
+            targetFrequencies: filteredFrequencies,
+            targetGains: filteredGains,
+            stage: .shelfOnly
         )
 
-        // 2. Build fitting targets with anchor points at 20Hz and 22kHz
+        // Extract Stage 1 shelf results for warm start
+        let stage1ShelfGains = stage1Result.filters.map { $0.gainDB }
+        let stage1ShelfFreqs = stage1Result.filters.map { $0.frequency }
+        let stage1ShelfQs = stage1Result.filters.map { $0.qFactor }
+        let warmStart = Stage1Result(
+            shelfGains: stage1ShelfGains,
+            shelfFreqs: stage1ShelfFreqs,
+            shelfQs: stage1ShelfQs
+        )
+
+        // Reconstruct shelves with Stage 1 optimized values for Stage 2
+        let stage2Shelves = shelves.enumerated().map { idx, shelf in
+            (freq: stage1ShelfFreqs[idx], gain: stage1ShelfGains[idx], q: stage1ShelfQs[idx], type: shelf.type)
+        }
+
+        // Stage 2a: Create bell filters between optimized shelf frequencies
+        let numBells = settings.maxFilters - 2
+        let bells = createBellsBetween(
+            lowFreq: stage1ShelfFreqs[0],
+            highFreq: stage1ShelfFreqs[1],
+            count: numBells,
+            targetFrequencies: filteredFrequencies,
+            targetGains: filteredGains
+        )
+
+        // Stage 2b: Optimize bells + shelves together
+        let stage2Result = try await optimizeSingleStage(
+            bells: bells,
+            shelves: stage2Shelves,
+            targetFrequencies: filteredFrequencies,
+            targetGains: filteredGains,
+            stage: .full,
+            warmStart: warmStart
+        )
+
+        return stage2Result
+        
+    }
+
+    // MARK: - Stage Parameter Building
+
+    /// Build parameter vector, bounds, and shelfData based on optimization stage
+    private func buildStageParameters(
+        bells: [(freq: Double, gain: Double, q: Double)],
+        shelves: [(freq: Double, gain: Double, q: Double, type: String)],
+        stage: OptimizationStage,
+        warmStart: Stage1Result?
+    ) -> (params: [Double], lowerBounds: [Double], upperBounds: [Double],
+          shelfData: [(freq: Double, gain: Double, q: Double, type: String)]) {
+
+        let nBells = bells.count
+        let nShelves = shelves.count
+
+        var params: [Double] = []
+        var lowerBounds: [Double] = []
+        var upperBounds: [Double] = []
+        var shelfData = shelves  // Will be modified for Stage 2
+
+        switch stage {
+        case .shelfOnly:
+            // STAGE 1: Optimize shelf Q and frequencies only (gains are FIXED to anchor points)
+            // Params: [shelfQs, log10(shelfFreqs)]
+            params.append(contentsOf: shelves.map { $0.q })
+            params.append(contentsOf: shelves.map { log10($0.freq) })  // LOG SPACE
+
+            // Q bounds: [0.5, 5.0]
+            for _ in 0..<nShelves {
+                lowerBounds.append(0.5)
+                upperBounds.append(5.0)
+            }
+
+            // Frequency bounds in LOG SPACE: Can move significantly in Stage 1
+            for shelf in shelves {
+                lowerBounds.append(log10(max(freqMin, shelf.freq * 0.5)))
+                upperBounds.append(log10(min(freqMax, shelf.freq * 2.0)))
+            }
+
+        case .full:
+            // STAGE 2: [bellGains, bellQs, shelfQs, log10(bellFreqs), log10(shelfFreqs)]
+            // NOTE: shelfGains are FIXED (not optimized)
+
+            // Bell gains
+            params.append(contentsOf: bells.map { $0.gain })
+            for _ in 0..<nBells {
+                lowerBounds.append(-25)
+                upperBounds.append(25)
+            }
+
+            // Bell Q factors
+            params.append(contentsOf: bells.map { $0.q })
+            for _ in 0..<nBells {
+                lowerBounds.append(0.5)
+                upperBounds.append(5.0)
+            }
+
+            // Shelf Q factors
+            params.append(contentsOf: shelves.map { $0.q })
+            for _ in 0..<nShelves {
+                lowerBounds.append(0.5)
+                upperBounds.append(5.0)
+            }
+
+            // Bell frequencies in LOG SPACE (can move 50%-200%)
+            params.append(contentsOf: bells.map { log10($0.freq) })
+            for bell in bells {
+                lowerBounds.append(log10(max(freqMin, bell.freq * 0.5)))
+                upperBounds.append(log10(min(freqMax, bell.freq * 2.0)))
+            }
+
+            // Shelf frequencies in LOG SPACE (warm start, can move ±20%)
+            // NOTE: warmStart.shelfFreqs are already in LINEAR space (from Stage 1 result)
+            if let ws = warmStart {
+                params.append(contentsOf: ws.shelfFreqs.map { log10($0) })
+                for freq in ws.shelfFreqs {
+                    lowerBounds.append(log10(max(freqMin, freq * 0.8)))
+                    upperBounds.append(log10(min(freqMax, freq * 1.2)))
+                }
+                // Update shelfData with warm start frequencies
+                shelfData = shelves.enumerated().map { idx, shelf in
+                    (freq: ws.shelfFreqs[idx], gain: shelf.gain, q: shelf.q, type: shelf.type)
+                }
+            } else {
+                // No warm start (shouldn't happen, but handle gracefully)
+                params.append(contentsOf: shelves.map { log10($0.freq) })
+                for shelf in shelves {
+                    lowerBounds.append(log10(max(freqMin, shelf.freq * 0.8)))
+                    upperBounds.append(log10(min(freqMax, shelf.freq * 1.2)))
+                }
+            }
+        }
+
+        return (params, lowerBounds, upperBounds, shelfData)
+    }
+
+    /// Extract optimized parameters and build EQResult based on stage
+    private func buildEQResult(
+        optimizedParams: [Double],
+        bells: [(freq: Double, gain: Double, q: Double)],
+        shelves: [(freq: Double, gain: Double, q: Double, type: String)],
+        shelfData: [(freq: Double, gain: Double, q: Double, type: String)],
+        stage: OptimizationStage,
+        targetResponse: [Double],
+        targetFrequencies: [Double],
+        targetGains: [Double]
+    ) -> EQResult {
+
+        let nBells = bells.count
+        let nShelves = shelves.count
+
+        var filters: [EQFilter] = []
+        var colorIndex = 0
+
+        switch stage {
+        case .shelfOnly:
+            // Shelf filters with FIXED gains, optimized Q and frequencies
+            // Params: [shelfQs, log10(shelfFreqs)]
+            let shelfGains = shelves.map { $0.gain }  // FIXED gains from anchor points
+            let shelfQs = Array(optimizedParams[0..<nShelves])
+            // Convert log-frequencies back to linear
+            let shelfFreqs = Array(optimizedParams[nShelves...]).map { pow(10, $0) }
+
+            for i in 0..<nShelves {
+                let shelfType: FilterType = shelves[i].type == "low" ? .lowShelf : .highShelf
+                filters.append(EQFilter(
+                    filterType: shelfType,
+                    frequency: BiquadMath.clampFrequency(shelfFreqs[i]),
+                    gainDB: shelfGains[i],
+                    qFactor: shelfQs[i],
+                    colorIndex: colorIndex
+                ))
+                colorIndex += 1
+            }
+
+            // Calculate error for Stage 1 (using LINEAR frequencies)
+            let finalResponse = calculateCombinedResponse(
+                bellGains: [],
+                bellFreqs: [],
+                bellQs: [],
+                shelfGains: shelfGains,
+                shelfFreqs: shelfFreqs,
+                shelfQs: shelfQs,
+                shelfData: shelves,
+                stage: .shelfOnly
+            )
+            let error = calculateRMSE(finalResponse, targetResponse)
+
+            return EQResult(
+                filters: filters,
+                error: error,
+                targetFrequencies: targetFrequencies,
+                targetGains: targetGains
+            )
+
+        case .full:
+            // Extract all parameters: [bellGains, bellQs, shelfQs, log10(bellFreqs), log10(shelfFreqs)]
+            // NOTE: shelfGains are FIXED (not in params)
+            let bellGains = Array(optimizedParams[0..<nBells])
+            let bellQs = Array(optimizedParams[nBells..<(2 * nBells)])
+            let shelfQs = Array(optimizedParams[(2 * nBells)..<(2 * nBells + nShelves)])
+            // Convert log-frequencies back to linear
+            let bellFreqs = Array(optimizedParams[(2 * nBells + nShelves)..<(2 * nBells + nShelves + nBells)]).map { pow(10, $0) }
+            let shelfFreqs = Array(optimizedParams[(2 * nBells + nShelves + nBells)...]).map { pow(10, $0) }
+            let shelfGains = shelves.map { $0.gain }  // FIXED gains from anchor points
+
+            // Build bell filters
+            for i in 0..<nBells {
+                filters.append(EQFilter(
+                    filterType: .bell,
+                    frequency: BiquadMath.clampFrequency(bellFreqs[i]),
+                    gainDB: bellGains[i],
+                    qFactor: bellQs[i],
+                    colorIndex: colorIndex
+                ))
+                colorIndex += 1
+            }
+
+            // Build shelf filters with optimized frequencies and Q
+            for i in 0..<nShelves {
+                let shelfType: FilterType = shelves[i].type == "low" ? .lowShelf : .highShelf
+                filters.append(EQFilter(
+                    filterType: shelfType,
+                    frequency: BiquadMath.clampFrequency(shelfFreqs[i]),
+                    gainDB: shelfGains[i],
+                    qFactor: shelfQs[i],
+                    colorIndex: colorIndex
+                ))
+                colorIndex += 1
+            }
+
+            // Calculate final error (using LINEAR frequencies)
+            let finalResponse = calculateCombinedResponse(
+                bellGains: bellGains,
+                bellFreqs: bellFreqs,
+                bellQs: bellQs,
+                shelfGains: shelfGains,
+                shelfFreqs: shelfFreqs,
+                shelfQs: shelfQs,
+                shelfData: shelfData,
+                stage: .full
+            )
+            let error = calculateRMSE(finalResponse, targetResponse)
+
+            return EQResult(
+                filters: filters,
+                error: error,
+                targetFrequencies: targetFrequencies,
+                targetGains: targetGains
+            )
+        }
+    }
+
+    /// Perform a single stage of optimization
+    private func optimizeSingleStage(
+        bells: [(freq: Double, gain: Double, q: Double)],
+        shelves: [(freq: Double, gain: Double, q: Double, type: String)],
+        targetFrequencies: [Double],
+        targetGains: [Double],
+        stage: OptimizationStage,
+        warmStart: Stage1Result? = nil
+    ) async throws -> EQResult {
+
+        // Build fitting targets with anchor points at 20Hz and 22kHz
         var fitFrequencies: [Double] = [20]
         var fitGains: [Double] = [targetGains.first ?? 0]
 
@@ -54,50 +349,31 @@ actor EQOptimizer {
         fitFrequencies.append(22000)
         fitGains.append(targetGains.last ?? 0)
 
-        // 3. Create target response curve
+        // Create target response curve
         let targetResponse = interpolateResponse(
             evalFrequencies: evalFrequencies,
             targetFrequencies: fitFrequencies,
             targetGains: fitGains
         )
 
-        // 4. Build initial parameters
         let nBells = bells.count
         let nShelves = shelves.count
 
-        // Parameters: [bell gains, shelf gains, bell Q factors, bell frequencies]
-        var params: [Double] = []
-        params.append(contentsOf: bells.map { $0.gain })           // Bell gains
-        params.append(contentsOf: shelves.map { $0.gain })         // Shelf gains
-        params.append(contentsOf: bells.map { $0.q })              // Bell Q factors
-        params.append(contentsOf: bells.map { $0.freq })           // Bell frequencies
+        // Build parameters based on stage
+        let (params, lowerBounds, upperBounds, shelfData) = buildStageParameters(
+            bells: bells,
+            shelves: shelves,
+            stage: stage,
+            warmStart: warmStart
+        )
 
-        // Bounds for each parameter
-        var lowerBounds: [Double] = []
-        var upperBounds: [Double] = []
+        // Constraint: shelves must pass through audiogram endpoints (both stages)
+        let constraintPoints: [(freq: Double, gain: Double)] = [
+            (freq: targetFrequencies.first ?? 250, gain: targetGains.first ?? 0),  // Low shelf -> first point
+            (freq: targetFrequencies.last ?? 8000, gain: targetGains.last ?? 0)    // High shelf -> last point
+        ]
 
-        // Bell gain bounds
-        for _ in 0..<nBells {
-            lowerBounds.append(-25)
-            upperBounds.append(25)
-        }
-        // Shelf gain bounds
-        for _ in 0..<nShelves {
-            lowerBounds.append(-25)
-            upperBounds.append(25)
-        }
-        // Bell Q bounds
-        for _ in 0..<nBells {
-            lowerBounds.append(0.5)
-            upperBounds.append(5.0)
-        }
-        // Bell frequency bounds (can move 50% to 200% of original)
-        for bell in bells {
-            lowerBounds.append(max(freqMin, bell.freq * 0.5))
-            upperBounds.append(min(freqMax, bell.freq * 2.0))
-        }
-
-        // 5. Run optimization
+        // Run optimization with stage-specific settings
         let optimizedParams = gradientDescent(
             initialParams: params,
             lowerBounds: lowerBounds,
@@ -105,57 +381,22 @@ actor EQOptimizer {
             targetResponse: targetResponse,
             nBells: nBells,
             nShelves: nShelves,
-            shelfData: shelves
+            shelfData: shelfData,
+            stage: stage,
+            constraintPoints: constraintPoints,
+            constraintWeight: shelfConstraintWeight,
+            learningRate: stage == .shelfOnly ? 0.3 : 0.5,      // Lower LR for Stage 1
+            maxIterations: stage == .shelfOnly ? 1000 : 1000
         )
 
-        // 6. Extract results
-        let bellGains = Array(optimizedParams[0..<nBells])
-        let shelfGains = Array(optimizedParams[nBells..<(nBells + nShelves)])
-        let bellQs = Array(optimizedParams[(nBells + nShelves)..<(nBells + nShelves + nBells)])
-        let bellFreqs = Array(optimizedParams[(nBells + nShelves + nBells)...])
-
-        // 7. Build EQFilter array
-        var filters: [EQFilter] = []
-        var colorIndex = 0
-
-        // Add bell filters
-        for i in 0..<nBells {
-            filters.append(EQFilter(
-                filterType: .bell,
-                frequency: BiquadMath.clampFrequency(bellFreqs[i]),
-                gainDB: bellGains[i],
-                qFactor: bellQs[i],
-                colorIndex: colorIndex
-            ))
-            colorIndex += 1
-        }
-
-        // Add shelf filters
-        for i in 0..<nShelves {
-            let shelfType: FilterType = shelves[i].type == "low" ? .lowShelf : .highShelf
-            filters.append(EQFilter(
-                filterType: shelfType,
-                frequency: BiquadMath.clampFrequency(shelves[i].freq),
-                gainDB: shelfGains[i],
-                qFactor: shelves[i].q,
-                colorIndex: colorIndex
-            ))
-            colorIndex += 1
-        }
-
-        // Calculate final error
-        let finalResponse = calculateCombinedResponse(
-            bellGains: bellGains,
-            bellFreqs: bellFreqs,
-            bellQs: bellQs,
-            shelfGains: shelfGains,
-            shelfData: shelves
-        )
-        let error = calculateRMSE(finalResponse, targetResponse)
-
-        return EQResult(
-            filters: filters,
-            error: error,
+        // Extract and build results based on stage
+        return buildEQResult(
+            optimizedParams: optimizedParams,
+            bells: bells,
+            shelves: shelves,
+            shelfData: shelfData,
+            stage: stage,
+            targetResponse: targetResponse,
             targetFrequencies: targetFrequencies,
             targetGains: targetGains
         )
@@ -171,6 +412,9 @@ actor EQOptimizer {
         nBells: Int,
         nShelves: Int,
         shelfData: [(freq: Double, gain: Double, q: Double, type: String)],
+        stage: OptimizationStage,
+        constraintPoints: [(freq: Double, gain: Double)] = [],
+        constraintWeight: Double = 0,
         learningRate: Double = 0.5,
         maxIterations: Int = 1000,
         tolerance: Double = 1e-6
@@ -189,7 +433,10 @@ actor EQOptimizer {
                 targetResponse: targetResponse,
                 nBells: nBells,
                 nShelves: nShelves,
-                shelfData: shelfData
+                shelfData: shelfData,
+                stage: stage,
+                constraintPoints: constraintPoints,
+                constraintWeight: constraintWeight
             )
 
             // Check convergence
@@ -213,7 +460,10 @@ actor EQOptimizer {
                     targetResponse: targetResponse,
                     nBells: nBells,
                     nShelves: nShelves,
-                    shelfData: shelfData
+                    shelfData: shelfData,
+                    stage: stage,
+                    constraintPoints: constraintPoints,
+                    constraintWeight: constraintWeight
                 )
                 gradient[i] = (perturbedLoss - currentLoss) / epsilon
             }
@@ -245,27 +495,60 @@ actor EQOptimizer {
         targetResponse: [Double],
         nBells: Int,
         nShelves: Int,
-        shelfData: [(freq: Double, gain: Double, q: Double, type: String)]
+        shelfData: [(freq: Double, gain: Double, q: Double, type: String)],
+        stage: OptimizationStage,
+        constraintPoints: [(freq: Double, gain: Double)],  // Points shelf must pass through
+        constraintWeight: Double  // How strongly to enforce (0 = off)
     ) -> Double {
-        let bellGains = Array(params[0..<nBells])
-        let shelfGains = Array(params[nBells..<(nBells + nShelves)])
-        let bellQs = Array(params[(nBells + nShelves)..<(nBells + nShelves + nBells)])
-        let bellFreqs = Array(params[(nBells + nShelves + nBells)...])
 
-        // Calculate current response
+        let bellGains: [Double]
+        let bellFreqs: [Double]
+        let bellQs: [Double]
+        let shelfGains: [Double]
+        let shelfFreqs: [Double]
+        let shelfQs: [Double]
+
+        switch stage {
+        case .shelfOnly:
+            // Stage 1: Q and log10(frequencies) only - gains are FIXED
+            // Params: [shelfQs, log10(shelfFreqs)]
+            bellGains = []
+            bellFreqs = []
+            bellQs = []
+            shelfGains = shelfData.map { $0.gain }  // FIXED gains from anchor points
+            shelfQs = Array(params[0..<nShelves])
+            // Convert log-frequencies back to linear
+            shelfFreqs = Array(params[nShelves...]).map { pow(10, $0) }
+
+        case .full:
+            // Stage 2: [bellGains, bellQs, shelfQs, log10(bellFreqs), log10(shelfFreqs)]
+            // NOTE: shelfGains are FIXED (not in params)
+            bellGains = Array(params[0..<nBells])
+            bellQs = Array(params[nBells..<(2 * nBells)])
+            shelfQs = Array(params[(2 * nBells)..<(2 * nBells + nShelves)])
+            // Convert log-frequencies back to linear
+            bellFreqs = Array(params[(2 * nBells + nShelves)..<(2 * nBells + nShelves + nBells)]).map { pow(10, $0) }
+            shelfFreqs = Array(params[(2 * nBells + nShelves + nBells)...]).map { pow(10, $0) }
+            shelfGains = shelfData.map { $0.gain }  // FIXED gains from anchor points
+        }
+
+        // Calculate current response (using LINEAR frequencies)
         let currentResponse = calculateCombinedResponse(
             bellGains: bellGains,
             bellFreqs: bellFreqs,
             bellQs: bellQs,
             shelfGains: shelfGains,
-            shelfData: shelfData
+            shelfFreqs: shelfFreqs,
+            shelfQs: shelfQs,
+            shelfData: shelfData,
+            stage: stage
         )
 
         // Overall shape RMSE
         let shapeRMSE = calculateRMSE(currentResponse, targetResponse)
 
-        // Q penalty (penalize extreme Q values)
-        let qPenalty = bellQs.map { max(0, $0 - 4) }.reduce(0, +) * 0.1
+        // Q penalty (only for bells in Stage 2)
+        let qPenalty = stage == .full ? bellQs.map { max(0, $0 - 4) }.reduce(0, +) * 0.1 : 0
 
         // Gain penalty (prefer smaller corrections)
         let gainPenalty = (
@@ -273,7 +556,25 @@ actor EQOptimizer {
             shelfGains.map { pow(abs($0), 1.5) }.reduce(0, +)
         ) * 0.02
 
-        return shapeRMSE * 4.0 + qPenalty + gainPenalty
+        // Constraint penalty: shelf must pass through specific points
+        var constraintPenalty = 0.0
+        if constraintWeight > 0 && !constraintPoints.isEmpty {
+            for constraint in constraintPoints {
+                // Calculate shelf-only response at constraint frequency
+                let shelfResponse = calculateShelfResponseAt(
+                    frequency: constraint.freq,
+                    shelfGains: shelfGains,
+                    shelfFreqs: shelfFreqs,
+                    shelfQs: shelfQs,
+                    shelfData: shelfData
+                )
+                let error = shelfResponse - constraint.gain
+                constraintPenalty += error * error
+            }
+            constraintPenalty *= constraintWeight
+        }
+
+        return shapeRMSE * 4.0 + qPenalty + gainPenalty + constraintPenalty
     }
 
     // MARK: - Response Calculation
@@ -283,33 +584,38 @@ actor EQOptimizer {
         bellFreqs: [Double],
         bellQs: [Double],
         shelfGains: [Double],
-        shelfData: [(freq: Double, gain: Double, q: Double, type: String)]
+        shelfFreqs: [Double],  // NEW - passed in (not from shelfData)
+        shelfQs: [Double],     // NEW - passed in (not from shelfData)
+        shelfData: [(freq: Double, gain: Double, q: Double, type: String)],
+        stage: OptimizationStage  // NEW - skip bells in Stage 1
     ) -> [Double] {
         var total = [Double](repeating: 0, count: evalFrequencies.count)
 
-        // Add bell responses
-        for i in 0..<bellGains.count {
-            let response = BiquadMath.filterResponse(
-                filterType: .bell,
-                frequency: bellFreqs[i],
-                gainDB: bellGains[i],
-                qFactor: bellQs[i],
-                evalFrequencies: evalFrequencies,
-                sampleRate: sampleRate
-            )
-            for j in 0..<total.count {
-                total[j] += response[j]
+        // Add bell responses (only in Stage 2)
+        if stage == .full {
+            for i in 0..<bellGains.count {
+                let response = BiquadMath.filterResponse(
+                    filterType: .bell,
+                    frequency: bellFreqs[i],
+                    gainDB: bellGains[i],
+                    qFactor: bellQs[i],
+                    evalFrequencies: evalFrequencies,
+                    sampleRate: sampleRate
+                )
+                for j in 0..<total.count {
+                    total[j] += response[j]
+                }
             }
         }
 
-        // Add shelf responses
+        // Add shelf responses (both stages)
         for i in 0..<shelfGains.count {
             let shelfType: FilterType = shelfData[i].type == "low" ? .lowShelf : .highShelf
             let response = BiquadMath.filterResponse(
                 filterType: shelfType,
-                frequency: shelfData[i].freq,
+                frequency: shelfFreqs[i],  // NEW - use passed-in frequency
                 gainDB: shelfGains[i],
-                qFactor: shelfData[i].q,
+                qFactor: shelfQs[i],      // NEW - use passed-in Q
                 evalFrequencies: evalFrequencies,
                 sampleRate: sampleRate
             )
@@ -352,5 +658,52 @@ actor EQOptimizer {
         guard response1.count == response2.count else { return Double.infinity }
         let squaredErrors = zip(response1, response2).map { ($0 - $1) * ($0 - $1) }
         return sqrt(squaredErrors.reduce(0, +) / Double(squaredErrors.count))
+    }
+
+    /// Calculate combined shelf response at a single frequency (for constraint checking)
+    private func calculateShelfResponseAt(
+        frequency: Double,
+        shelfGains: [Double],
+        shelfFreqs: [Double],
+        shelfQs: [Double],
+        shelfData: [(freq: Double, gain: Double, q: Double, type: String)]
+    ) -> Double {
+        var total = 0.0
+        for i in 0..<shelfGains.count {
+            let shelfType: FilterType = shelfData[i].type == "low" ? .lowShelf : .highShelf
+            let response = BiquadMath.filterResponse(
+                filterType: shelfType,
+                frequency: shelfFreqs[i],
+                gainDB: shelfGains[i],
+                qFactor: shelfQs[i],
+                evalFrequencies: [frequency],
+                sampleRate: sampleRate
+            )
+            total += response[0]
+        }
+        return total
+    }
+
+    /// Create bell filters spaced evenly (in log space) between shelf frequencies
+    private func createBellsBetween(
+        lowFreq: Double,
+        highFreq: Double,
+        count: Int,
+        targetFrequencies: [Double],
+        targetGains: [Double]
+    ) -> [(freq: Double, gain: Double, q: Double)] {
+        guard count > 0 else { return [] }
+
+        // Space bells evenly in LOG space between shelf frequencies
+        let logLow = log10(lowFreq)
+        let logHigh = log10(highFreq)
+        let step = (logHigh - logLow) / Double(count + 1)
+
+        return (1...count).map { i in
+            let freq = pow(10, logLow + step * Double(i))
+            // Interpolate initial gain from target curve
+            let gain = linearInterpolate(x: freq, xValues: targetFrequencies, yValues: targetGains)
+            return (freq: freq, gain: gain, q: 1.0)
+        }
     }
 }
