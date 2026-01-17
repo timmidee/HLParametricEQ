@@ -122,6 +122,9 @@ struct ContentView: View {
                         }
                         Divider()
                         SettingsView(viewModel: viewModel)
+
+                        Divider()
+                        AudiogramChartView(viewModel: viewModel)
                     }
                     .padding()
                 }
@@ -138,7 +141,7 @@ struct ContentView: View {
 //                }
 
             }
-            .frame(minWidth: 320, idealWidth: 380, maxWidth: 450)
+            .frame(minWidth: 490, idealWidth: 500, maxWidth: 600)
 
             // Right panel: Chart and Results
             VStack(spacing: 0) {
