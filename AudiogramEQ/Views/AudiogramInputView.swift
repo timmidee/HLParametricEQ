@@ -9,18 +9,13 @@ import SwiftUI
 
 struct AudiogramInputView: View {
     @Bindable var viewModel: AudiogramViewModel
+    var side: Ear
 
     private let frequencies = EarData.standardFrequencies
     private let frequencyLabels = ["125", "250", "500", "750", "1k", "1.5k", "2k", "3k", "4k", "6k", "8k"]
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Audiogram (dB HL)")
-                .font(.headline)
-
-            Text("Enter your hearing loss values. 0 = normal hearing, higher = more loss.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
 
             // Frequency headers
             HStack(spacing: 4) {
@@ -46,7 +41,7 @@ struct AudiogramInputView: View {
 
                 ForEach(frequencies.indices, id: \.self) { index in
                     ThresholdField(
-                        value: thresholdBinding(at: index),
+                        value: thresholdBinding(at: index, side: side),
                         frequency: frequencies[index]
                     )
                 }
@@ -55,43 +50,41 @@ struct AudiogramInputView: View {
             // Quick actions
             HStack {
                 Button("Clear All") {
-                    clearAllThresholds()
+                    clearAllThresholds(side: side)
                 }
                 .buttonStyle(.link)
                 .font(.caption)
 
                 Spacer()
 
-                Button("Copy Left to Right") {
-                    copyLeftToRight()
-                }
-                .buttonStyle(.link)
-                .font(.caption)
-                .disabled(viewModel.currentEar == .left)
             }
         }
     }
 
-    private func thresholdBinding(at index: Int) -> Binding<Double> {
+    private func thresholdBinding(at index: Int, side: Ear) -> Binding<Double> {
         Binding(
             get: {
-                let data = viewModel.currentEarData
+                let data = side == .left ? viewModel.leftEarData : viewModel.rightEarData
                 guard index < data.thresholdsDBHL.count else { return 0 }
                 return data.thresholdsDBHL[index]
             },
             set: { newValue in
-                viewModel.updateThreshold(at: index, value: newValue)
+                viewModel.updateThreshold(at: index, value: newValue, side: side)
             }
         )
     }
 
-    private func clearAllThresholds() {
+    private func clearAllThresholds(side: Ear) {
         for index in frequencies.indices {
-            viewModel.updateThreshold(at: index, value: 0)
+            viewModel.updateThreshold(at: index, value: 0, side: side)
         }
     }
 
     private func copyLeftToRight() {
+        viewModel.copyLeftToRight()
+    }
+    
+    private func copyRightToLeft() {
         viewModel.copyLeftToRight()
     }
 }
@@ -117,7 +110,7 @@ struct ThresholdField: View {
 }
 
 #Preview {
-    AudiogramInputView(viewModel: AudiogramViewModel())
+    AudiogramInputView(viewModel: AudiogramViewModel(), side: .left)
         .padding()
         .frame(width: 400)
 }

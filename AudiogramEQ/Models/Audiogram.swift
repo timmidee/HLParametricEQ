@@ -91,13 +91,15 @@ struct FrequencyRatios: Codable, Equatable {
 /// Optimization settings for EQ calculation
 struct OptimizationSettings: Codable, Equatable {
     var compensationMethod: CompensationMethod
-    var maxFilters: Int                    // 4-20, typically 8
+    var maxFiltersLeft: Int                    // 4-20, typically 8
+    var maxFiltersRight: Int
     // var strategy: FilterReductionStrategy
     var frequencyRatios: FrequencyRatios   // For frequency_aware method
 
     static let `default` = OptimizationSettings(
         compensationMethod: .frequencyAware,
-        maxFilters: 8,
+        maxFiltersLeft: 5,
+        maxFiltersRight: 5,
         // strategy: .smooth,
         frequencyRatios: .default
     )

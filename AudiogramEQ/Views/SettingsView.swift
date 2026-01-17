@@ -36,29 +36,6 @@ struct SettingsView: View {
                     .foregroundStyle(.tertiary)
             }
 
-            // Max filters
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Maximum Filters: \(viewModel.audiogram.settings.maxFilters)")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-
-                Slider(
-                    value: Binding(
-                        get: { Double(viewModel.audiogram.settings.maxFilters) },
-                        set: {
-                            viewModel.audiogram.settings.maxFilters = Int($0)
-                            viewModel.settingsChanged()
-                        }
-                    ),
-                    in: 2...16,
-                    step: 1
-                )
-
-                Text("More filters = more precise, but harder to enter in Roon")
-                    .font(.caption)
-                    .foregroundStyle(.tertiary)
-            }
-
             // Frequency ratios (collapsible)
             if viewModel.audiogram.settings.compensationMethod == .frequencyAware {
                 FrequencyRatiosView(

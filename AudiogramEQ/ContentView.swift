@@ -14,20 +14,112 @@ struct ContentView: View {
         HSplitView {
             // Left panel: Input and Settings
             VStack(spacing: 0) {
-                // Ear selector
-                Picker("Ear", selection: $viewModel.currentEar) {
-                    ForEach(Ear.allCases) { ear in
-                        Text(ear.displayName).tag(ear)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .padding()
 
                 Divider()
 
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
-                        AudiogramInputView(viewModel: viewModel)
+                        Text("Audiogram (dB HL)")
+                            .font(.headline)
+
+                        Text("Enter your hearing loss values. 0 = normal hearing, higher = more loss, -1 = no value.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Divider()
+                        
+                        HStack{
+                            Text("Left")
+                            Image(systemName: "ear").scaleEffect(x: -1, y: 1)
+                        }
+                        AudiogramInputView(viewModel: viewModel, side: .left)
+                        
+                        HStack{
+                            Spacer()
+                            // Max filters
+                            VStack(alignment: .leading, spacing: 4) {
+
+                                Picker("# filters", selection:
+                                    Binding(
+                                        get: { viewModel.audiogram.settings.maxFiltersLeft },
+                                        set: {
+                                            viewModel.audiogram.settings.maxFiltersLeft = $0
+                                            viewModel.settingsChanged()
+                                        }
+                                    )
+                                ){
+                                    ForEach(Int(2)...Int(16), id: \.self){
+                                        Text("\($0)")
+                                    }
+                                }
+                                .pickerStyle(.menu)
+                            }
+                            Button {
+                                Task {
+                                    await viewModel.generateLeftEar()
+                                    viewModel.currentEar = .left
+                                }
+                            } label: {
+                                if viewModel.isOptimizing {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                        .padding(.trailing, 4)
+                                    Text("Optimizing...")
+                                } else {
+                                    Image(systemName: "waveform.badge.plus")
+                                    Text("Generate EQ")
+                                }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(viewModel.isOptimizing)
+                        }
+                        
+                        Divider()
+                        
+                        HStack{
+                            Text("Right")
+                            Image(systemName: "ear")
+                        }
+                        AudiogramInputView(viewModel: viewModel, side: .right)
+                        HStack{
+                            Spacer()
+                            // Max filters
+                            VStack(alignment: .leading, spacing: 4) {
+
+                                Picker("# filters", selection:
+                                    Binding(
+                                        get: { viewModel.audiogram.settings.maxFiltersRight },
+                                        set: {
+                                            viewModel.audiogram.settings.maxFiltersRight = $0
+                                            viewModel.settingsChanged()
+                                        }
+                                    )
+                                ){
+                                    ForEach(Int(2)...Int(16), id: \.self){
+                                        Text("\($0)")
+                                    }
+                                }
+                                .pickerStyle(.menu)
+                            }
+                            
+                            Button {
+                                Task {
+                                    await viewModel.generateRightEar()
+                                    viewModel.currentEar = .right
+                                }
+                            } label: {
+                                if viewModel.isOptimizing {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                        .padding(.trailing, 4)
+                                    Text("Optimizing...")
+                                } else {
+                                    Image(systemName: "waveform.badge.plus")
+                                    Text("Generate EQ")
+                                }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(viewModel.isOptimizing)
+                        }
                         Divider()
                         SettingsView(viewModel: viewModel)
                     }
@@ -36,43 +128,31 @@ struct ContentView: View {
 
                 Divider()
 
-                // Generate button
-                HStack {
-                    Button {
-                        Task {
-                            await viewModel.generateBothEars()
-                        }
-                    } label: {
-                        if viewModel.isOptimizing {
-                            ProgressView()
-                                .controlSize(.small)
-                                .padding(.trailing, 4)
-                            Text("Optimizing...")
-                        } else {
-                            Image(systemName: "waveform.badge.plus")
-                            Text("Generate EQ")
-                        }
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(viewModel.isOptimizing)
+//                if viewModel.hasResults {
+//                    Button {
+//                        viewModel.copyToClipboard()
+//                    } label: {
+//                        Image(systemName: "doc.on.doc")
+//                        Text("Copy")
+//                    }
+//                }
 
-                    Spacer()
-
-                    if viewModel.hasResults {
-                        Button {
-                            viewModel.copyToClipboard()
-                        } label: {
-                            Image(systemName: "doc.on.doc")
-                            Text("Copy")
-                        }
-                    }
-                }
-                .padding()
             }
             .frame(minWidth: 320, idealWidth: 380, maxWidth: 450)
 
             // Right panel: Chart and Results
             VStack(spacing: 0) {
+                HStack{
+                    // Ear selector
+                    Picker("Ear", selection: $viewModel.currentEar) {
+                        ForEach(Ear.allCases) { ear in
+                            Text(ear.displayName).tag(ear)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .padding()
+                    Spacer()
+                }
                 // Always show chart (target dots appear even without EQ results)
                 EQChartView(viewModel: viewModel)
                     .frame(minHeight: 300)

@@ -20,7 +20,7 @@ struct FilterTuningView: View {
 
                 Button("Reset") {
                     Task {
-                        await viewModel.resetCurrentEar()
+                        await viewModel.resetEar(viewModel.currentEar)
                     }
                 }
                 .buttonStyle(.link)

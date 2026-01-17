@@ -43,7 +43,8 @@ actor EQOptimizer {
     func optimize(
         targetFrequencies: [Double],
         targetGains: [Double],
-        settings: OptimizationSettings
+        settings: OptimizationSettings,
+        side: Ear
     ) async throws -> EQResult {
 
         // Filter out points with negative gain (negative = "no data for this frequency")
@@ -90,7 +91,14 @@ actor EQOptimizer {
         }
 
         // Stage 2a: Create bell filters between optimized shelf frequencies
-        let numBells = settings.maxFilters - 2
+        let maxFilters: Int
+        switch side{
+        case .left:
+            maxFilters = settings.maxFiltersLeft
+        case .right:
+            maxFilters = settings.maxFiltersRight
+        }
+        let numBells = maxFilters - 2
         let bells = createBellsBetween(
             lowFreq: stage1ShelfFreqs[0],
             highFreq: stage1ShelfFreqs[1],
@@ -373,7 +381,7 @@ actor EQOptimizer {
             (freq: targetFrequencies.last ?? 8000, gain: targetGains.last ?? 0)    // High shelf -> last point
         ]
 
-        // Run optimization with stage-specific settings
+        // Run optimization with gradient descent
         let optimizedParams = gradientDescent(
             initialParams: params,
             lowerBounds: lowerBounds,
@@ -385,8 +393,7 @@ actor EQOptimizer {
             stage: stage,
             constraintPoints: constraintPoints,
             constraintWeight: shelfConstraintWeight,
-            learningRate: stage == .shelfOnly ? 0.3 : 0.5,      // Lower LR for Stage 1
-            maxIterations: stage == .shelfOnly ? 1000 : 1000
+            maxIterations: stage == .shelfOnly ? 50 : 100
         )
 
         // Extract and build results based on stage
@@ -486,6 +493,204 @@ actor EQOptimizer {
         }
 
         return params
+    }
+
+    // MARK: - L-BFGS-B Optimizer
+
+    private func lbfgsb(
+        initialParams: [Double],
+        lowerBounds: [Double],
+        upperBounds: [Double],
+        targetResponse: [Double],
+        nBells: Int,
+        nShelves: Int,
+        shelfData: [(freq: Double, gain: Double, q: Double, type: String)],
+        stage: OptimizationStage,
+        constraintPoints: [(freq: Double, gain: Double)] = [],
+        constraintWeight: Double = 0,
+        maxIterations: Int = 100,
+        tolerance: Double = 1e-6,
+        memorySize: Int = 10
+    ) -> [Double] {
+        let n = initialParams.count
+        var x = initialParams
+        let epsilon = 1e-7  // For numerical gradient
+
+        // History for L-BFGS (stores last m corrections)
+        var sHistory: [[Double]] = []  // s_k = x_{k+1} - x_k
+        var yHistory: [[Double]] = []  // y_k = g_{k+1} - g_k
+        var rhoHistory: [Double] = []  // rho_k = 1 / (y_k · s_k)
+
+        // Helper: compute numerical gradient
+        func computeGradient(_ params: [Double]) -> [Double] {
+            let f0 = objectiveFunction(
+                params: params,
+                targetResponse: targetResponse,
+                nBells: nBells,
+                nShelves: nShelves,
+                shelfData: shelfData,
+                stage: stage,
+                constraintPoints: constraintPoints,
+                constraintWeight: constraintWeight
+            )
+            var grad = [Double](repeating: 0, count: n)
+            for i in 0..<n {
+                var p = params
+                p[i] += epsilon
+                let f1 = objectiveFunction(
+                    params: p,
+                    targetResponse: targetResponse,
+                    nBells: nBells,
+                    nShelves: nShelves,
+                    shelfData: shelfData,
+                    stage: stage,
+                    constraintPoints: constraintPoints,
+                    constraintWeight: constraintWeight
+                )
+                grad[i] = (f1 - f0) / epsilon
+            }
+            return grad
+        }
+
+        // Helper: project onto bounds
+        func projectOnBounds(_ params: [Double]) -> [Double] {
+            return zip(zip(params, lowerBounds), upperBounds).map { arg in
+                let ((val, lb), ub) = arg
+                return max(lb, min(ub, val))
+            }
+        }
+
+        // Helper: dot product
+        func dot(_ a: [Double], _ b: [Double]) -> Double {
+            return zip(a, b).map(*).reduce(0, +)
+        }
+
+        // Helper: vector subtraction
+        func subtract(_ a: [Double], _ b: [Double]) -> [Double] {
+            return zip(a, b).map(-)
+        }
+
+        // Helper: vector addition
+        func add(_ a: [Double], _ b: [Double]) -> [Double] {
+            return zip(a, b).map(+)
+        }
+
+        // Helper: scalar multiply
+        func scale(_ s: Double, _ v: [Double]) -> [Double] {
+            return v.map { $0 * s }
+        }
+
+        var g = computeGradient(x)
+        var prevLoss = Double.infinity
+
+        for iteration in 0..<maxIterations {
+            let currentLoss = objectiveFunction(
+                params: x,
+                targetResponse: targetResponse,
+                nBells: nBells,
+                nShelves: nShelves,
+                shelfData: shelfData,
+                stage: stage,
+                constraintPoints: constraintPoints,
+                constraintWeight: constraintWeight
+            )
+
+            // Check convergence
+            let gradNorm = sqrt(dot(g, g))
+            if gradNorm < tolerance || abs(prevLoss - currentLoss) < tolerance {
+                break
+            }
+            prevLoss = currentLoss
+
+            // L-BFGS two-loop recursion to compute search direction
+            var q = g
+            let m = sHistory.count
+            var alpha = [Double](repeating: 0, count: m)
+
+            // First loop (backward)
+            for i in stride(from: m - 1, through: 0, by: -1) {
+                alpha[i] = rhoHistory[i] * dot(sHistory[i], q)
+                q = subtract(q, scale(alpha[i], yHistory[i]))
+            }
+
+            // Initial Hessian approximation (scaled identity)
+            var r: [Double]
+            if m > 0 {
+                let yk = yHistory[m - 1]
+                let sk = sHistory[m - 1]
+                let gamma = dot(sk, yk) / dot(yk, yk)
+                r = scale(gamma, q)
+            } else {
+                r = q  // First iteration: use gradient directly
+            }
+
+            // Second loop (forward)
+            for i in 0..<m {
+                let beta = rhoHistory[i] * dot(yHistory[i], r)
+                r = add(r, scale(alpha[i] - beta, sHistory[i]))
+            }
+
+            // Search direction (negative of r)
+            let direction = scale(-1.0, r)
+
+            // Line search with backtracking (Armijo condition)
+            var stepSize = 1.0
+            let c1 = 1e-4
+            let dirDotGrad = dot(direction, g)
+
+            var xNew = projectOnBounds(add(x, scale(stepSize, direction)))
+            var fNew = objectiveFunction(
+                params: xNew,
+                targetResponse: targetResponse,
+                nBells: nBells,
+                nShelves: nShelves,
+                shelfData: shelfData,
+                stage: stage,
+                constraintPoints: constraintPoints,
+                constraintWeight: constraintWeight
+            )
+
+            var lineSearchIter = 0
+            while fNew > currentLoss + c1 * stepSize * dirDotGrad && lineSearchIter < 20 {
+                stepSize *= 0.5
+                xNew = projectOnBounds(add(x, scale(stepSize, direction)))
+                fNew = objectiveFunction(
+                    params: xNew,
+                    targetResponse: targetResponse,
+                    nBells: nBells,
+                    nShelves: nShelves,
+                    shelfData: shelfData,
+                    stage: stage,
+                    constraintPoints: constraintPoints,
+                    constraintWeight: constraintWeight
+                )
+                lineSearchIter += 1
+            }
+
+            // Update position
+            let s = subtract(xNew, x)
+            x = xNew
+
+            // Compute new gradient
+            let gNew = computeGradient(x)
+            let y = subtract(gNew, g)
+            g = gNew
+
+            // Update history (only if curvature condition satisfied)
+            let ys = dot(y, s)
+            if ys > 1e-10 {
+                if sHistory.count >= memorySize {
+                    sHistory.removeFirst()
+                    yHistory.removeFirst()
+                    rhoHistory.removeFirst()
+                }
+                sHistory.append(s)
+                yHistory.append(y)
+                rhoHistory.append(1.0 / ys)
+            }
+        }
+
+        return x
     }
 
     // MARK: - Objective Function
