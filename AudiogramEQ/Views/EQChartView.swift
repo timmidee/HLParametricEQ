@@ -43,7 +43,7 @@ struct EQChartView: View {
 
             Spacer()
 
-            if let error = viewModel.currentResult?.error {
+            if let error = viewModel.currentResult?.recalculatedError {
                 Text("RMSE: \(error, specifier: "%.2f") dB")
                     .font(.caption)
                     .foregroundStyle(.secondary)

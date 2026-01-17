@@ -107,6 +107,18 @@ struct EQResult: Equatable, Codable {
         return response.max() ?? 0
     }
 
+    /// Recalculate RMSE based on current filter settings vs target
+    /// Uses same evaluation as optimizer (500 log-spaced points with interpolated target)
+    var recalculatedError: Double {
+        guard !targetFrequencies.isEmpty else { return error }
+        let response = combinedResponse(at: EQErrorCalculator.evalFrequencies)
+        return EQErrorCalculator.calculateRMSE(
+            filterResponse: response,
+            targetFrequencies: targetFrequencies,
+            targetGains: targetGains
+        )
+    }
+
     /// Get filters sorted by frequency
     var sortedFilters: [EQFilter] {
         filters.sorted { $0.frequency < $1.frequency }
@@ -163,5 +175,77 @@ struct EQResponseCalculator {
         let frequencies = BiquadMath.logSpace(start: 20, end: 22000, count: 500)
         let response = combinedResponse(at: frequencies)
         return response.max() ?? 0
+    }
+}
+
+/// Shared error calculation - used by both optimizer and UI
+enum EQErrorCalculator {
+    /// Standard evaluation frequencies (500 log-spaced points)
+    static let evalFrequencies = BiquadMath.logSpace(start: 20, end: 22000, count: 500)
+
+    /// Calculate RMSE between filter response and target
+    /// Uses same interpolation as optimizer: 20Hz anchor, midpoints, 22kHz anchor
+    static func calculateRMSE(
+        filterResponse: [Double],
+        targetFrequencies: [Double],
+        targetGains: [Double]
+    ) -> Double {
+        let targetResponse = buildInterpolatedTarget(
+            targetFrequencies: targetFrequencies,
+            targetGains: targetGains
+        )
+        guard filterResponse.count == targetResponse.count else { return Double.infinity }
+        let squaredErrors = zip(filterResponse, targetResponse).map { ($0 - $1) * ($0 - $1) }
+        return sqrt(squaredErrors.reduce(0, +) / Double(squaredErrors.count))
+    }
+
+    /// Build interpolated target curve at evalFrequencies
+    /// Includes 20Hz anchor, midpoints between audiogram points, and 22kHz anchor
+    static func buildInterpolatedTarget(
+        targetFrequencies: [Double],
+        targetGains: [Double]
+    ) -> [Double] {
+        // Build fitting targets with anchor points at 20Hz and 22kHz
+        var fitFrequencies: [Double] = [20]
+        var fitGains: [Double] = [targetGains.first ?? 0]
+
+        // Add all audiogram points with interpolated midpoints between them
+        for i in 0..<targetFrequencies.count {
+            fitFrequencies.append(targetFrequencies[i])
+            fitGains.append(targetGains[i])
+
+            // Add midpoint between this and next audiogram point (geometric mean in freq)
+            if i < targetFrequencies.count - 1 {
+                let midFreq = sqrt(targetFrequencies[i] * targetFrequencies[i + 1])
+                let midGain = (targetGains[i] + targetGains[i + 1]) / 2.0
+                fitFrequencies.append(midFreq)
+                fitGains.append(midGain)
+            }
+        }
+
+        // Add 22kHz anchor
+        fitFrequencies.append(22000)
+        fitGains.append(targetGains.last ?? 0)
+
+        // Interpolate to evalFrequencies
+        return evalFrequencies.map { freq in
+            linearInterpolate(x: freq, xValues: fitFrequencies, yValues: fitGains)
+        }
+    }
+
+    /// Linear interpolation helper
+    private static func linearInterpolate(x: Double, xValues: [Double], yValues: [Double]) -> Double {
+        guard !xValues.isEmpty else { return 0 }
+        if x <= xValues.first! { return yValues.first! }
+        if x >= xValues.last! { return yValues.last! }
+
+        for i in 0..<(xValues.count - 1) {
+            if x >= xValues[i] && x <= xValues[i + 1] {
+                let t = (x - xValues[i]) / (xValues[i + 1] - xValues[i])
+                return yValues[i] + t * (yValues[i + 1] - yValues[i])
+            }
+        }
+
+        return yValues.last!
     }
 }

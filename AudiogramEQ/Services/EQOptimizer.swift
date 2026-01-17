@@ -128,7 +128,8 @@ actor EQOptimizer {
         bells: [(freq: Double, gain: Double, q: Double)],
         shelves: [(freq: Double, gain: Double, q: Double, type: String)],
         stage: OptimizationStage,
-        warmStart: Stage1Result?
+        warmStart: Stage1Result?,
+        frequencyLimits: (low: Double, high: Double)
     ) -> (params: [Double], lowerBounds: [Double], upperBounds: [Double],
           shelfData: [(freq: Double, gain: Double, q: Double, type: String)]) {
 
@@ -184,11 +185,11 @@ actor EQOptimizer {
                 upperBounds.append(5.0)
             }
 
-            // Bell frequencies in LOG SPACE (can move 50%-200%)
+            // Bell frequencies in LOG SPACE (can move anywhere between audiogram limits)
             params.append(contentsOf: bells.map { log10($0.freq) })
-            for bell in bells {
-                lowerBounds.append(log10(max(freqMin, bell.freq * 0.5)))
-                upperBounds.append(log10(min(freqMax, bell.freq * 2.0)))
+            for _ in 0..<nBells {
+                lowerBounds.append(log10(frequencyLimits.low))
+                upperBounds.append(log10(frequencyLimits.high))
             }
 
             // Shelf frequencies in LOG SPACE (warm start, can move ±20%)
@@ -255,18 +256,13 @@ actor EQOptimizer {
                 colorIndex += 1
             }
 
-            // Calculate error for Stage 1 (using LINEAR frequencies)
-            let finalResponse = calculateCombinedResponse(
-                bellGains: [],
-                bellFreqs: [],
-                bellQs: [],
-                shelfGains: shelfGains,
-                shelfFreqs: shelfFreqs,
-                shelfQs: shelfQs,
-                shelfData: shelves,
-                stage: .shelfOnly
+            // Calculate error using shared calculator (same as recalculatedError)
+            let filterResponse = EQResponseCalculator(filters: filters).combinedResponse(at: EQErrorCalculator.evalFrequencies)
+            let error = EQErrorCalculator.calculateRMSE(
+                filterResponse: filterResponse,
+                targetFrequencies: targetFrequencies,
+                targetGains: targetGains
             )
-            let error = calculateRMSE(finalResponse, targetResponse)
 
             return EQResult(
                 filters: filters,
@@ -311,18 +307,13 @@ actor EQOptimizer {
                 colorIndex += 1
             }
 
-            // Calculate final error (using LINEAR frequencies)
-            let finalResponse = calculateCombinedResponse(
-                bellGains: bellGains,
-                bellFreqs: bellFreqs,
-                bellQs: bellQs,
-                shelfGains: shelfGains,
-                shelfFreqs: shelfFreqs,
-                shelfQs: shelfQs,
-                shelfData: shelfData,
-                stage: .full
+            // Calculate error using shared calculator (same as recalculatedError)
+            let filterResponse = EQResponseCalculator(filters: filters).combinedResponse(at: EQErrorCalculator.evalFrequencies)
+            let error = EQErrorCalculator.calculateRMSE(
+                filterResponse: filterResponse,
+                targetFrequencies: targetFrequencies,
+                targetGains: targetGains
             )
-            let error = calculateRMSE(finalResponse, targetResponse)
 
             return EQResult(
                 filters: filters,
@@ -344,13 +335,22 @@ actor EQOptimizer {
     ) async throws -> EQResult {
 
         // Build fitting targets with anchor points at 20Hz and 22kHz
+        // Add interpolated points between audiogram frequencies to prevent overfitting
         var fitFrequencies: [Double] = [20]
         var fitGains: [Double] = [targetGains.first ?? 0]
 
-        // Add middle points (exclude edge audiogram frequencies - shelves handle those)
-        for i in 1..<(targetFrequencies.count - 1) {
+        // Add all audiogram points with interpolated midpoints between them
+        for i in 0..<targetFrequencies.count {
             fitFrequencies.append(targetFrequencies[i])
             fitGains.append(targetGains[i])
+
+            // Add midpoint between this and next audiogram point (geometric mean in freq)
+            if i < targetFrequencies.count - 1 {
+                let midFreq = sqrt(targetFrequencies[i] * targetFrequencies[i + 1])
+                let midGain = (targetGains[i] + targetGains[i + 1]) / 2.0
+                fitFrequencies.append(midFreq)
+                fitGains.append(midGain)
+            }
         }
 
         // Add 22kHz anchor
@@ -372,7 +372,8 @@ actor EQOptimizer {
             bells: bells,
             shelves: shelves,
             stage: stage,
-            warmStart: warmStart
+            warmStart: warmStart,
+            frequencyLimits: (low: targetFrequencies.first ?? 250, high: targetFrequencies.last ?? 8000)
         )
 
         // Constraint: shelves must pass through audiogram endpoints (both stages)
@@ -381,8 +382,8 @@ actor EQOptimizer {
             (freq: targetFrequencies.last ?? 8000, gain: targetGains.last ?? 0)    // High shelf -> last point
         ]
 
-        // Run optimization with gradient descent
-        let optimizedParams = gradientDescent(
+        // Run optimization with Adam
+        let optimizedParams = adam(
             initialParams: params,
             lowerBounds: lowerBounds,
             upperBounds: upperBounds,
@@ -393,7 +394,7 @@ actor EQOptimizer {
             stage: stage,
             constraintPoints: constraintPoints,
             constraintWeight: shelfConstraintWeight,
-            maxIterations: stage == .shelfOnly ? 50 : 100
+            maxIterations: stage == .shelfOnly ? 500 : 2000
         )
 
         // Extract and build results based on stage
@@ -409,8 +410,97 @@ actor EQOptimizer {
         )
     }
 
-    // MARK: - Gradient Descent Optimizer
+    // MARK: - Adam Optimizer
 
+    private func adam(
+        initialParams: [Double],
+        lowerBounds: [Double],
+        upperBounds: [Double],
+        targetResponse: [Double],
+        nBells: Int,
+        nShelves: Int,
+        shelfData: [(freq: Double, gain: Double, q: Double, type: String)],
+        stage: OptimizationStage,
+        constraintPoints: [(freq: Double, gain: Double)] = [],
+        constraintWeight: Double = 0,
+        learningRate: Double = 0.1,
+        maxIterations: Int = 1000,
+        tolerance: Double = 1e-7
+    ) -> [Double] {
+        var params = initialParams
+        let n = params.count
+        let epsilon = 1e-6      // For numerical gradient
+        let adamEps = 1e-8      // For Adam denominator stability
+        let beta1 = 0.9         // First moment decay
+        let beta2 = 0.999       // Second moment decay
+
+        // Adam moment estimates
+        var m = [Double](repeating: 0, count: n)  // First moment (mean)
+        var v = [Double](repeating: 0, count: n)  // Second moment (variance)
+
+        var prevLoss = Double.infinity
+
+        for t in 1...maxIterations {
+            // Calculate current loss
+            let currentLoss = objectiveFunction(
+                params: params,
+                targetResponse: targetResponse,
+                nBells: nBells,
+                nShelves: nShelves,
+                shelfData: shelfData,
+                stage: stage,
+                constraintPoints: constraintPoints,
+                constraintWeight: constraintWeight
+            )
+
+            // Check convergence
+            if abs(prevLoss - currentLoss) < tolerance {
+                break
+            }
+            prevLoss = currentLoss
+
+            // Calculate numerical gradient
+            var gradient = [Double](repeating: 0, count: n)
+            for i in 0..<n {
+                var perturbedParams = params
+                perturbedParams[i] += epsilon
+                let perturbedLoss = objectiveFunction(
+                    params: perturbedParams,
+                    targetResponse: targetResponse,
+                    nBells: nBells,
+                    nShelves: nShelves,
+                    shelfData: shelfData,
+                    stage: stage,
+                    constraintPoints: constraintPoints,
+                    constraintWeight: constraintWeight
+                )
+                gradient[i] = (perturbedLoss - currentLoss) / epsilon
+            }
+
+            // Adam update
+            let tDouble = Double(t)
+            for i in 0..<n {
+                // Update biased first moment estimate
+                m[i] = beta1 * m[i] + (1 - beta1) * gradient[i]
+                // Update biased second moment estimate
+                v[i] = beta2 * v[i] + (1 - beta2) * gradient[i] * gradient[i]
+
+                // Bias-corrected estimates
+                let mHat = m[i] / (1 - pow(beta1, tDouble))
+                let vHat = v[i] / (1 - pow(beta2, tDouble))
+
+                // Update parameter
+                params[i] -= learningRate * mHat / (sqrt(vHat) + adamEps)
+
+                // Apply bounds
+                params[i] = max(lowerBounds[i], min(upperBounds[i], params[i]))
+            }
+        }
+
+        return params
+    }
+
+    // Keep gradient descent as fallback
     private func gradientDescent(
         initialParams: [Double],
         lowerBounds: [Double],
@@ -430,11 +520,9 @@ actor EQOptimizer {
         let epsilon = 1e-6
         var prevLoss = Double.infinity
 
-        // Adaptive learning rate
         var lr = learningRate
 
         for iteration in 0..<maxIterations {
-            // Calculate current loss
             let currentLoss = objectiveFunction(
                 params: params,
                 targetResponse: targetResponse,
@@ -446,18 +534,15 @@ actor EQOptimizer {
                 constraintWeight: constraintWeight
             )
 
-            // Check convergence
             if abs(prevLoss - currentLoss) < tolerance {
                 break
             }
 
-            // Reduce learning rate if loss increased
             if currentLoss > prevLoss {
                 lr *= 0.5
             }
             prevLoss = currentLoss
 
-            // Calculate numerical gradient
             var gradient = [Double](repeating: 0, count: params.count)
             for i in 0..<params.count {
                 var perturbedParams = params
@@ -475,18 +560,15 @@ actor EQOptimizer {
                 gradient[i] = (perturbedLoss - currentLoss) / epsilon
             }
 
-            // Update parameters with gradient clipping
             let gradientNorm = sqrt(gradient.map { $0 * $0 }.reduce(0, +))
             let maxGradNorm = 10.0
             let scale = gradientNorm > maxGradNorm ? maxGradNorm / gradientNorm : 1.0
 
             for i in 0..<params.count {
                 params[i] -= lr * gradient[i] * scale
-                // Apply bounds
                 params[i] = max(lowerBounds[i], min(upperBounds[i], params[i]))
             }
 
-            // Decay learning rate
             if iteration % 100 == 0 && iteration > 0 {
                 lr *= 0.9
             }
