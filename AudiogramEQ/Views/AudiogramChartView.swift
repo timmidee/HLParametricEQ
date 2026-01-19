@@ -19,51 +19,78 @@ struct AudiogramChartView: View {
                 .font(.headline)
 
             Chart {
-                // Left ear - green X's
-                ForEach(leftEarPoints, id: \.frequency) { point in
-                    PointMark(
-                        x: .value("Frequency", log10(point.frequency)),
-                        y: .value("Threshold", point.threshold * -1.0)
-                    )
-                    .foregroundStyle(.green)
-                    .symbol {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 10, weight: .bold))
-                            .foregroundStyle(.green)
+                
+                if viewModel.mode == .audiogram {
+                    // Left ear - green X's
+                    ForEach(leftEarPoints, id: \.frequency) { point in
+                        PointMark(
+                            x: .value("Frequency", log10(point.frequency)),
+                            y: .value("Threshold", point.threshold * -1.0)
+                        )
+                        .foregroundStyle(.green)
+                        .symbol {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundStyle(.green)
+                        }
+                    }
+                    
+                    // Connect left ear points with lines
+                    ForEach(leftEarPoints, id: \.frequency) { point in
+                        LineMark(
+                            x: .value("Frequency", log10(point.frequency)),
+                            y: .value("Threshold", point.threshold * -1.0),
+                            series: .value("Ear", "Left")
+                        )
+                        .foregroundStyle(.green.opacity(0.5))
+                        .lineStyle(StrokeStyle(lineWidth: 1))
+                    }
+                    
+                    // Right ear - red O's
+                    ForEach(rightEarPoints, id: \.frequency) { point in
+                        PointMark(
+                            x: .value("Frequency", log10(point.frequency)),
+                            y: .value("Threshold", point.threshold * -1.0)
+                        )
+                        .foregroundStyle(.red)
+                        .symbol(.circle)
+                        .symbolSize(60)
+                    }
+                    
+                    // Connect right ear points with lines
+                    ForEach(rightEarPoints, id: \.frequency) { point in
+                        LineMark(
+                            x: .value("Frequency", log10(point.frequency)),
+                            y: .value("Threshold", point.threshold * -1.0),
+                            series: .value("Ear", "Right")
+                        )
+                        .foregroundStyle(.red.opacity(0.5))
+                        .lineStyle(StrokeStyle(lineWidth: 1, dash: [4, 2]))
                     }
                 }
-
-                // Connect left ear points with lines
-                ForEach(leftEarPoints, id: \.frequency) { point in
-                    LineMark(
-                        x: .value("Frequency", log10(point.frequency)),
-                        y: .value("Threshold", point.threshold * -1.0),
-                        series: .value("Ear", "Left")
-                    )
-                    .foregroundStyle(.green.opacity(0.5))
-                    .lineStyle(StrokeStyle(lineWidth: 1))
-                }
-
-                // Right ear - red O's
-                ForEach(rightEarPoints, id: \.frequency) { point in
-                    PointMark(
-                        x: .value("Frequency", log10(point.frequency)),
-                        y: .value("Threshold", point.threshold * -1.0)
-                    )
-                    .foregroundStyle(.red)
-                    .symbol(.circle)
-                    .symbolSize(60)
-                }
-
-                // Connect right ear points with lines
-                ForEach(rightEarPoints, id: \.frequency) { point in
-                    LineMark(
-                        x: .value("Frequency", log10(point.frequency)),
-                        y: .value("Threshold", point.threshold * -1.0),
-                        series: .value("Ear", "Right")
-                    )
-                    .foregroundStyle(.red.opacity(0.5))
-                    .lineStyle(StrokeStyle(lineWidth: 1, dash: [4, 2]))
+                
+                if viewModel.mode == .age {
+                    // Right ear - red O's
+                    ForEach(agePoints, id: \.frequency) { point in
+                        PointMark(
+                            x: .value("Frequency", log10(point.frequency)),
+                            y: .value("Threshold", point.threshold * -1.0)
+                        )
+                        .foregroundStyle(.blue)
+                        .symbol(.circle)
+                        .symbolSize(60)
+                    }
+                    
+                    // Connect right ear points with lines
+                    ForEach(agePoints, id: \.frequency) { point in
+                        LineMark(
+                            x: .value("Frequency", log10(point.frequency)),
+                            y: .value("Threshold", point.threshold * -1.0),
+                            series: .value("Ear", "Right")
+                        )
+                        .foregroundStyle(.blue.opacity(0.5))
+                        .lineStyle(StrokeStyle(lineWidth: 1, dash: [4, 2]))
+                    }
                 }
             }
             .chartYScale(domain: [-120, 10])
@@ -106,23 +133,25 @@ struct AudiogramChartView: View {
             .padding(.vertical, 4)
             .frame(height: 250)
 
-            // Legend
-            HStack(spacing: 16) {
-                HStack(spacing: 4) {
-                    Image(systemName: "xmark")
-                        .foregroundStyle(.green)
-                    Text("Left")
-                        .font(.caption)
+            if viewModel.mode == .audiogram{
+                // Legend
+                HStack(spacing: 16) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "xmark")
+                            .foregroundStyle(.green)
+                        Text("Left")
+                            .font(.caption)
+                    }
+                    HStack(spacing: 4) {
+                        Circle()
+                            .stroke(.red, lineWidth: 1.5)
+                            .frame(width: 8, height: 8)
+                        Text("Right")
+                            .font(.caption)
+                    }
                 }
-                HStack(spacing: 4) {
-                    Circle()
-                        .stroke(.red, lineWidth: 1.5)
-                        .frame(width: 8, height: 8)
-                    Text("Right")
-                        .font(.caption)
-                }
+                .foregroundStyle(.secondary)
             }
-            .foregroundStyle(.secondary)
         }
     }
 
@@ -142,6 +171,13 @@ struct AudiogramChartView: View {
 
     private var rightEarPoints: [AudiogramPoint] {
         let data = viewModel.rightEarData
+        return zip(data.frequencies, data.thresholdsDBHL)
+            .filter { $0.1 >= 0 }  // Ignore negative values
+            .map { AudiogramPoint(frequency: $0.0, threshold: $0.1) }
+    }
+    
+    private var agePoints: [AudiogramPoint] {
+        let data = viewModel.ageEarData
         return zip(data.frequencies, data.thresholdsDBHL)
             .filter { $0.1 >= 0 }  // Ignore negative values
             .map { AudiogramPoint(frequency: $0.0, threshold: $0.1) }

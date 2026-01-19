@@ -70,7 +70,20 @@ struct EQChartView: View {
                 .symbolSize(80)
             }
 
-            // Combined response line
+            // Individual filter responses (semi-transparent)
+            ForEach(individualFilterData, id: \.filterId) { filterData in
+                ForEach(filterData.points) { point in
+                    LineMark(
+                        x: .value("Frequency", point.logFreq),
+                        y: .value("Gain", point.gain),
+                        series: .value("Filter", filterData.filterId.uuidString)
+                    )
+                    .foregroundStyle(filterData.color.opacity(0.4))
+                    .lineStyle(StrokeStyle(lineWidth: 1.5))
+                }
+            }
+
+            // Combined response line (on top)
             ForEach(combinedLineData) { point in
                 LineMark(
                     x: .value("Frequency", point.logFreq),
@@ -129,10 +142,28 @@ struct EQChartView: View {
         }
     }
 
+    private struct FilterResponseData {
+        let filterId: UUID
+        let color: Color
+        let points: [ChartPoint]
+    }
+
+    private var individualFilterData: [FilterResponseData] {
+        guard let result = viewModel.currentResult else { return [] }
+
+        return result.filters.filter { $0.isEnabled }.map { filter in
+            let response = filter.response(at: evalFrequencies)
+            let points = zip(evalFrequencies, response).map {
+                ChartPoint(logFreq: log10d($0), gain: $1, series: filter.id.uuidString)
+            }
+            return FilterResponseData(filterId: filter.id, color: filter.color, points: points)
+        }
+    }
+
     // MARK: - Axis Configuration
 
     private var xAxisValues: [Double] {
-        [20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000].map { log10d($0) }
+        [20, 125, 250, 500, 1000, 2000, 4000, 6000, 8000, 16000, 20000].map { log10d($0) }
     }
 
     private var yAxisDomain: ClosedRange<Double> {

@@ -8,6 +8,18 @@
 import SwiftUI
 import Observation
 
+enum Modes: String, CaseIterable{
+    case audiogram = "Audiogram"
+    case age = "Age"
+}
+
+extension ISO7029{
+    static func makeEarData(age: Int, gender: Gender, percentile: Int = 50) -> EarData {
+        let loss = ISO7029.getAudiogram(age: Double(age), gender: gender, includeEHF: true)
+        return EarData(frequencies: loss.frequencies, thresholdsDBHL: loss.thresholdDeviation)
+    }
+}
+
 @Observable
 @MainActor
 final class AudiogramViewModel {
@@ -15,11 +27,43 @@ final class AudiogramViewModel {
     // MARK: - State
 
     var audiogram: Audiogram
+    var stereoResult: EQResult?
     var leftResult: EQResult?
     var rightResult: EQResult?
     var currentEar: Ear = .left
+    var mode: Modes = .audiogram {
+        didSet {
+            switch mode {
+            case .age:
+                currentEar = .stereo
+            case .audiogram:
+                currentEar = .left
+            }
+        }
+    }
     var isOptimizing = false
     var optimizationError: Error?
+    var userAge: Int = 40 {
+        didSet {
+            audiogram.ageEar = ISO7029.makeEarData(age: userAge, gender: userGender)
+            defaults.set(userAge, forKey: userAgeKey)
+        }
+    }
+    var userGender: Gender = .female {
+        didSet {
+            audiogram.ageEar = ISO7029.makeEarData(age: userAge, gender: userGender)
+            switch userGender{
+            case .female:
+                defaults.set("gemale", forKey: userGenderKey)
+            case .male:
+                defaults.set("male", forKey: userGenderKey)
+            }
+        }
+    }
+
+    // Progress tracking
+    var optimizationProgress: Double = 0
+    var optimizationStage: Int = 1
 
     // MARK: - Dependencies
 
@@ -28,6 +72,9 @@ final class AudiogramViewModel {
     private let audiogramKey = "savedAudiogram"
     private let leftResultKey = "savedLeftResult"
     private let rightResultKey = "savedRightResult"
+    private let stereoResultKey = "savedStereoResult"
+    private let userAgeKey = "savedUserAge"
+    private let userGenderKey = "savedUserGender"
 
     // MARK: - Initialization
 
@@ -52,6 +99,23 @@ final class AudiogramViewModel {
            let rightDecoded = try? JSONDecoder().decode(EQResult.self, from: rightData) {
             self.rightResult = rightDecoded
         }
+        
+        if let stereoData = defaults.data(forKey: stereoResultKey),
+           let stereoDecoded = try? JSONDecoder().decode(EQResult.self, from: stereoData) {
+            self.stereoResult = stereoDecoded
+        }
+        
+        let age = defaults.integer(forKey: userAgeKey)
+        if age > 0 {
+            self.userAge = age
+        }
+        
+        let gender = defaults.string(forKey: userGenderKey)
+        if gender == "male"{
+            self.userGender = .male
+        } else if gender == "female"{
+            self.userGender = .female
+        }
     }
 
     // MARK: - Computed Properties
@@ -63,34 +127,119 @@ final class AudiogramViewModel {
     var rightEarData: EarData {
         audiogram.rightEar ?? audiogram.leftEar
     }
+    
+    var ageEarData: EarData {
+        audiogram.ageEar
+    }
 
     var currentEarData: EarData {
         get {
-            currentEar == .left ? audiogram.leftEar : (audiogram.rightEar ?? audiogram.leftEar)
+            switch currentEar{
+            case .left:
+                return audiogram.leftEar
+            case .right:
+                return audiogram.rightEar ?? audiogram.leftEar
+            case .stereo:
+                return audiogram.ageEar
+            }
         }
         set {
-            if currentEar == .left {
+            switch currentEar {
+            case .left:
                 audiogram.leftEar = newValue
-            } else {
+            case .right:
                 audiogram.rightEar = newValue
+            case .stereo:
+                audiogram.ageEar = newValue
             }
         }
     }
 
     var currentResult: EQResult? {
-        currentEar == .left ? leftResult : rightResult
+        switch currentEar {
+        case .left:
+            return leftResult
+        case .right:
+            return rightResult
+        case .stereo:
+            return stereoResult
+        }
     }
 
     var currentFilters: [EQFilter] {
         currentResult?.filters ?? []
     }
 
-    var currentBoosts: [Double] {
+    // MARK: - Normalized Boosts
+
+    /// Raw (unnormalized) boosts for each ear
+    private var rawLeftBoosts: [Double] {
         CompensationCalculator.calculate(
-            for: currentEarData,
+            for: audiogram.leftEar,
             method: audiogram.settings.compensationMethod,
             ratios: audiogram.settings.frequencyRatios
         )
+    }
+
+    private var rawRightBoosts: [Double] {
+        CompensationCalculator.calculate(
+            for: audiogram.rightEar ?? audiogram.leftEar,
+            method: audiogram.settings.compensationMethod,
+            ratios: audiogram.settings.frequencyRatios
+        )
+    }
+
+    private var rawStereoBoosts: [Double] {
+        CompensationCalculator.calculate(
+            for: audiogram.ageEar,
+            method: audiogram.settings.compensationMethod,
+            ratios: audiogram.settings.frequencyRatios
+        )
+    }
+
+    /// Minimum boost across both ears (for left/right normalization)
+    private var globalMinBoost: Double {
+        let leftPositive = rawLeftBoosts.filter { $0 >= 0 }
+        let rightPositive = rawRightBoosts.filter { $0 >= 0 }
+        let allPositive = leftPositive + rightPositive
+        return allPositive.min() ?? 0
+    }
+
+    /// Normalized boosts for left ear (min across both ears = 0)
+    var normalizedLeftBoosts: [Double] {
+        let minBoost = globalMinBoost
+        return rawLeftBoosts.map { boost in
+            boost >= 0 ? boost - minBoost : boost
+        }
+    }
+
+    /// Normalized boosts for right ear (min across both ears = 0)
+    var normalizedRightBoosts: [Double] {
+        let minBoost = globalMinBoost
+        return rawRightBoosts.map { boost in
+            boost >= 0 ? boost - minBoost : boost
+        }
+    }
+
+    /// Normalized boosts for stereo/age curve (min of this curve = 0)
+    var normalizedStereoBoosts: [Double] {
+        let positiveBoosts = rawStereoBoosts.filter { $0 >= 0 }
+        let minBoost = positiveBoosts.min() ?? 0
+        return rawStereoBoosts.map { boost in
+            boost >= 0 ? boost - minBoost : boost
+        }
+    }
+
+    /// Current normalized boosts based on selected ear
+    var currentBoosts: [Double] {
+        switch currentEar {
+        case .left:
+            return normalizedLeftBoosts
+        case .right:
+            return normalizedRightBoosts
+        case .stereo:
+            return normalizedStereoBoosts
+        }
     }
 
     var requiredHeadroom: Double {
@@ -100,38 +249,46 @@ final class AudiogramViewModel {
     }
 
     var hasResults: Bool {
-        leftResult != nil || rightResult != nil
+        leftResult != nil || rightResult != nil || stereoResult != nil
     }
 
     // MARK: - Actions
+    
+    /// Generate EQ for stereo/age curve
+    func generateAgeCurve() async {
+        isOptimizing = true
+        optimizationError = nil
 
-    /// Generate EQ for current ear
-//    func generateEQ() async {
-//        isOptimizing = true
-//        optimizationError = nil
-//
-//        do {
-//            let earData = currentEarData
-//            let boosts = currentBoosts
-//
-//            let result = try await optimizer.optimize(
-//                targetFrequencies: earData.frequencies,
-//                targetGains: boosts,
-//                settings: audiogram.settings
-//            )
-//
-//            if currentEar == .left {
-//                leftResult = result
-//            } else {
-//                rightResult = result
-//            }
-//            saveResults()
-//        } catch {
-//            optimizationError = error
-//        }
-//
-//        isOptimizing = false
-//    }
+        do {
+            stereoResult = try await optimizer.optimize(
+                targetFrequencies: audiogram.ageEar.frequencies,
+                targetGains: normalizedStereoBoosts,
+                settings: audiogram.settings,
+                side: .stereo,
+                onProgress: { [weak self] progress in
+                    Task { @MainActor in
+                        self?.stereoResult = progress.result
+                        self?.optimizationProgress = progress.progress
+                        self?.optimizationStage = progress.stage
+                    }
+                }
+            )
+
+            saveResults()
+        } catch {
+            optimizationError = error
+        }
+        
+        do {
+            try await Task.sleep(for: .seconds(1))
+        } catch {
+            optimizationError = error
+        }
+        
+
+        isOptimizing = false
+        optimizationProgress = 0
+    }
     
     /// Generate EQ for left ear
     func generateLeftEar() async {
@@ -139,53 +296,72 @@ final class AudiogramViewModel {
         optimizationError = nil
 
         do {
-            // Left ear
-            let leftBoosts = CompensationCalculator.calculate(
-                for: audiogram.leftEar,
-                method: audiogram.settings.compensationMethod,
-                ratios: audiogram.settings.frequencyRatios
-            )
             leftResult = try await optimizer.optimize(
                 targetFrequencies: audiogram.leftEar.frequencies,
-                targetGains: leftBoosts,
+                targetGains: normalizedLeftBoosts,
                 settings: audiogram.settings,
-                side: .left
+                side: .left,
+                onProgress: { [weak self] progress in
+                    Task { @MainActor in
+                        self?.leftResult = progress.result
+                        self?.optimizationProgress = progress.progress
+                        self?.optimizationStage = progress.stage
+                    }
+                }
             )
-            
+
             saveResults()
         } catch {
             optimizationError = error
         }
+        
+        do {
+            try await Task.sleep(for: .seconds(1))
+        } catch {
+            optimizationError = error
+        }
+        
 
         isOptimizing = false
+        optimizationProgress = 0
     }
-    
+
     /// Generate EQ for right ear
     func generateRightEar() async {
         isOptimizing = true
         optimizationError = nil
-        
+
         do {
             // Right ear (if different)
             if let rightEar = audiogram.rightEar,
                rightEar.thresholdsDBHL != audiogram.leftEar.thresholdsDBHL {
-                let rightBoosts = CompensationCalculator.calculate(
-                    for: rightEar,
-                    method: audiogram.settings.compensationMethod,
-                    ratios: audiogram.settings.frequencyRatios
-                )
                 rightResult = try await optimizer.optimize(
                     targetFrequencies: rightEar.frequencies,
-                    targetGains: rightBoosts,
+                    targetGains: normalizedRightBoosts,
                     settings: audiogram.settings,
-                    side: .right
+                    side: .right,
+                    onProgress: { [weak self] progress in
+                        Task { @MainActor in
+                            self?.rightResult = progress.result
+                            self?.optimizationProgress = progress.progress
+                            self?.optimizationStage = progress.stage
+                        }
+                    }
                 )
             }
         } catch {
             optimizationError = error
         }
+
+        // let animation reach 100% for progress bar
+        do {
+            try await Task.sleep(for: .seconds(2))
+        } catch {
+            optimizationError = error
+        }
         
         isOptimizing = false
+        optimizationProgress = 0
     }
 
     /// Generate EQ for both ears
@@ -195,31 +371,35 @@ final class AudiogramViewModel {
 
         do {
             // Left ear
-            let leftBoosts = CompensationCalculator.calculate(
-                for: audiogram.leftEar,
-                method: audiogram.settings.compensationMethod,
-                ratios: audiogram.settings.frequencyRatios
-            )
             leftResult = try await optimizer.optimize(
                 targetFrequencies: audiogram.leftEar.frequencies,
-                targetGains: leftBoosts,
+                targetGains: normalizedLeftBoosts,
                 settings: audiogram.settings,
-                side: .left
+                side: .left,
+                onProgress: { [weak self] progress in
+                    Task { @MainActor in
+                        self?.leftResult = progress.result
+                        self?.optimizationProgress = progress.progress
+                        self?.optimizationStage = progress.stage
+                    }
+                }
             )
 
             // Right ear (if different)
             if let rightEar = audiogram.rightEar,
                rightEar.thresholdsDBHL != audiogram.leftEar.thresholdsDBHL {
-                let rightBoosts = CompensationCalculator.calculate(
-                    for: rightEar,
-                    method: audiogram.settings.compensationMethod,
-                    ratios: audiogram.settings.frequencyRatios
-                )
                 rightResult = try await optimizer.optimize(
                     targetFrequencies: rightEar.frequencies,
-                    targetGains: rightBoosts,
+                    targetGains: normalizedRightBoosts,
                     settings: audiogram.settings,
-                    side: .right
+                    side: .right,
+                    onProgress: { [weak self] progress in
+                        Task { @MainActor in
+                            self?.rightResult = progress.result
+                            self?.optimizationProgress = progress.progress
+                            self?.optimizationStage = progress.stage
+                        }
+                    }
                 )
             } else {
                 // Same audiogram - copy with new UUIDs for independent tuning
@@ -229,8 +409,15 @@ final class AudiogramViewModel {
         } catch {
             optimizationError = error
         }
+        
+        do {
+            try await Task.sleep(for: .seconds(2))
+        } catch {
+            optimizationError = error
+        }
 
         isOptimizing = false
+        optimizationProgress = 0
     }
 
     /// Update a single filter
@@ -241,10 +428,16 @@ final class AudiogramViewModel {
                 leftResult = result
                 saveResults()
             }
-        } else if var result = rightResult {
+        } else if currentEar == .right, var result = rightResult {
             if let index = result.filters.firstIndex(where: { $0.id == filter.id }) {
                 result.filters[index] = filter
                 rightResult = result
+                saveResults()
+            }
+        } else  if currentEar == .stereo, var result = stereoResult {
+            if let index = result.filters.firstIndex(where: { $0.id == filter.id }) {
+                result.filters[index] = filter
+                stereoResult = result
                 saveResults()
             }
         }
@@ -257,8 +450,9 @@ final class AudiogramViewModel {
             await self.generateLeftEar()
         case .right:
             await self.generateRightEar()
+        case .stereo:
+            await self.generateAgeCurve()
         }
-        // await generateEQ()
     }
 
     /// Update threshold for a frequency
@@ -286,6 +480,9 @@ final class AudiogramViewModel {
                   index < rightEar.thresholdsDBHL.count else { return }
             rightEar.thresholdsDBHL[index] = value
             audiogram.rightEar = rightEar
+        case .stereo:
+            guard index < audiogram.ageEar.thresholdsDBHL.count else { return }
+            audiogram.ageEar.thresholdsDBHL[index] = value
         }
         saveAudiogram()
     }
@@ -307,6 +504,11 @@ final class AudiogramViewModel {
         if let rightResult = rightResult,
            let encoded = try? JSONEncoder().encode(rightResult) {
             defaults.set(encoded, forKey: rightResultKey)
+        }
+        
+        if let stereoResult = stereoResult,
+           let encoded = try? JSONEncoder().encode(stereoResult) {
+            defaults.set(encoded, forKey: stereoResultKey)
         }
     }
 

@@ -174,7 +174,7 @@ struct FilterRowView: View {
         updated.isEnabled = isEnabled
         updated.frequency = BiquadMath.clampFrequency(frequency)
         updated.gainDB = gain
-        updated.qFactor = max(0.5, min(5.0, qFactor))
+        updated.qFactor = max(QBounds.minQ(for: filter.filterType), min(QBounds.max, qFactor))
         onUpdate(updated)
     }
 }

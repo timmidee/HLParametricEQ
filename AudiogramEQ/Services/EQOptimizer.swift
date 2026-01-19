@@ -34,17 +34,35 @@ actor EQOptimizer {
         BiquadMath.logSpace(start: freqMin, end: freqMax, count: 500)
     }()
 
+    /// Progress info passed during optimization
+    struct OptimizationProgress: Sendable {
+        let result: EQResult
+        let iteration: Int
+        let maxIterations: Int
+        let stage: Int  // 1 or 2
+
+        var progress: Double {
+            Double(iteration) / Double(maxIterations)
+        }
+    }
+
+    /// Progress callback type - receives intermediate results and progress info
+    typealias ProgressCallback = @Sendable (OptimizationProgress) -> Void
+
     /// Optimize EQ filters to match target response
     /// - Parameters:
     ///   - targetFrequencies: Target frequencies in Hz
     ///   - targetGains: Target gains in dB
     ///   - settings: Optimization settings
+    ///   - side: Which ear
+    ///   - onProgress: Optional callback fired every N iterations with intermediate result
     /// - Returns: EQ optimization result
     func optimize(
         targetFrequencies: [Double],
         targetGains: [Double],
         settings: OptimizationSettings,
-        side: Ear
+        side: Ear,
+        onProgress: ProgressCallback? = nil
     ) async throws -> EQResult {
 
         // Filter out points with negative gain (negative = "no data for this frequency")
@@ -90,18 +108,20 @@ actor EQOptimizer {
             (freq: stage1ShelfFreqs[idx], gain: stage1ShelfGains[idx], q: stage1ShelfQs[idx], type: shelf.type)
         }
 
-        // Stage 2a: Create bell filters between optimized shelf frequencies
+        // Stage 2a: Create bell filters between audiogram frequency limits
         let maxFilters: Int
         switch side{
         case .left:
             maxFilters = settings.maxFiltersLeft
         case .right:
             maxFilters = settings.maxFiltersRight
+        case .stereo:
+            maxFilters = settings.maxFiltersAge
         }
         let numBells = maxFilters - 2
         let bells = createBellsBetween(
-            lowFreq: stage1ShelfFreqs[0],
-            highFreq: stage1ShelfFreqs[1],
+            lowFreq: filteredFrequencies.first ?? 250,
+            highFreq: filteredFrequencies.last ?? 8000,
             count: numBells,
             targetFrequencies: filteredFrequencies,
             targetGains: filteredGains
@@ -114,7 +134,8 @@ actor EQOptimizer {
             targetFrequencies: filteredFrequencies,
             targetGains: filteredGains,
             stage: .full,
-            warmStart: warmStart
+            warmStart: warmStart,
+            onProgress: onProgress
         )
 
         return stage2Result
@@ -148,10 +169,10 @@ actor EQOptimizer {
             params.append(contentsOf: shelves.map { $0.q })
             params.append(contentsOf: shelves.map { log10($0.freq) })  // LOG SPACE
 
-            // Q bounds: [0.5, 5.0]
+            // Q bounds for shelves (lower Q = gentler transition)
             for _ in 0..<nShelves {
-                lowerBounds.append(0.5)
-                upperBounds.append(5.0)
+                lowerBounds.append(QBounds.shelfMin)
+                upperBounds.append(QBounds.max)
             }
 
             // Frequency bounds in LOG SPACE: Can move significantly in Stage 1
@@ -174,15 +195,15 @@ actor EQOptimizer {
             // Bell Q factors
             params.append(contentsOf: bells.map { $0.q })
             for _ in 0..<nBells {
-                lowerBounds.append(0.5)
-                upperBounds.append(5.0)
+                lowerBounds.append(QBounds.bellMin)
+                upperBounds.append(QBounds.max)
             }
 
             // Shelf Q factors
             params.append(contentsOf: shelves.map { $0.q })
             for _ in 0..<nShelves {
-                lowerBounds.append(0.5)
-                upperBounds.append(5.0)
+                lowerBounds.append(QBounds.shelfMin)
+                upperBounds.append(QBounds.max)
             }
 
             // Bell frequencies in LOG SPACE (can move anywhere between audiogram limits)
@@ -331,7 +352,8 @@ actor EQOptimizer {
         targetFrequencies: [Double],
         targetGains: [Double],
         stage: OptimizationStage,
-        warmStart: Stage1Result? = nil
+        warmStart: Stage1Result? = nil,
+        onProgress: ProgressCallback? = nil
     ) async throws -> EQResult {
 
         // Build fitting targets with anchor points at 20Hz and 22kHz
@@ -382,6 +404,33 @@ actor EQOptimizer {
             (freq: targetFrequencies.last ?? 8000, gain: targetGains.last ?? 0)    // High shelf -> last point
         ]
 
+        // Iteration counts
+        let maxIter = stage == .shelfOnly ? 500 : 2000
+        let stageNum = stage == .shelfOnly ? 1 : 2
+
+        // Create progress handler that builds EQResult from intermediate params
+        let progressHandler: ((Int, Int, [Double]) -> Void)? = onProgress.map { callback in
+            { iteration, maxIterations, intermediateParams in
+                let result = self.buildEQResult(
+                    optimizedParams: intermediateParams,
+                    bells: bells,
+                    shelves: shelves,
+                    shelfData: shelfData,
+                    stage: stage,
+                    targetResponse: targetResponse,
+                    targetFrequencies: targetFrequencies,
+                    targetGains: targetGains
+                )
+                let progress = OptimizationProgress(
+                    result: result,
+                    iteration: iteration,
+                    maxIterations: maxIterations,
+                    stage: stageNum
+                )
+                callback(progress)
+            }
+        }
+
         // Run optimization with Adam
         let optimizedParams = adam(
             initialParams: params,
@@ -394,7 +443,8 @@ actor EQOptimizer {
             stage: stage,
             constraintPoints: constraintPoints,
             constraintWeight: shelfConstraintWeight,
-            maxIterations: stage == .shelfOnly ? 500 : 2000
+            maxIterations: maxIter,
+            onProgress: progressHandler
         )
 
         // Extract and build results based on stage
@@ -425,7 +475,9 @@ actor EQOptimizer {
         constraintWeight: Double = 0,
         learningRate: Double = 0.1,
         maxIterations: Int = 1000,
-        tolerance: Double = 1e-7
+        tolerance: Double = 1e-7,
+        onProgress: ((Int, Int, [Double]) -> Void)? = nil,
+        progressInterval: Int = 20
     ) -> [Double] {
         var params = initialParams
         let n = params.count
@@ -439,6 +491,9 @@ actor EQOptimizer {
         var v = [Double](repeating: 0, count: n)  // Second moment (variance)
 
         var prevLoss = Double.infinity
+
+        // Report initial state
+        onProgress?(0, maxIterations, params)
 
         for t in 1...maxIterations {
             // Calculate current loss
@@ -455,6 +510,8 @@ actor EQOptimizer {
 
             // Check convergence
             if abs(prevLoss - currentLoss) < tolerance {
+                // Report final state before breaking
+                onProgress?(maxIterations, maxIterations, params)
                 break
             }
             prevLoss = currentLoss
@@ -495,7 +552,15 @@ actor EQOptimizer {
                 // Apply bounds
                 params[i] = max(lowerBounds[i], min(upperBounds[i], params[i]))
             }
+
+            // Report progress every N iterations
+            if t % progressInterval == 0 {
+                onProgress?(t, maxIterations, params)
+            }
         }
+
+        // Final progress report (100%)
+        onProgress?(maxIterations, maxIterations, params)
 
         return params
     }
@@ -861,7 +926,23 @@ actor EQOptimizer {
             constraintPenalty *= constraintWeight
         }
 
-        return shapeRMSE * 4.0 + qPenalty + gainPenalty + constraintPenalty
+        // Clustering penalty: discourage bells from getting too close together
+        var clusteringPenalty = 0.0
+        if stage == .full && bellFreqs.count > 1 {
+            let minSeparation = log10(2.0) / 3  // ~1/3 octave in log space
+            for i in 0..<bellFreqs.count {
+                for j in (i + 1)..<bellFreqs.count {
+                    let logDist = abs(log10(bellFreqs[i]) - log10(bellFreqs[j]))
+                    if logDist < minSeparation {
+                        // Quadratic penalty grows as filters get closer
+                        clusteringPenalty += pow(minSeparation - logDist, 2)
+                    }
+                }
+            }
+            clusteringPenalty *= 50.0  // Weight to make it significant
+        }
+
+        return shapeRMSE * 4.0 + qPenalty + gainPenalty + constraintPenalty + clusteringPenalty
     }
 
     // MARK: - Response Calculation
@@ -981,16 +1062,34 @@ actor EQOptimizer {
     ) -> [(freq: Double, gain: Double, q: Double)] {
         guard count > 0 else { return [] }
 
-        // Space bells evenly in LOG space between shelf frequencies
         let logLow = log10(lowFreq)
         let logHigh = log10(highFreq)
-        let step = (logHigh - logLow) / Double(count + 1)
 
-        return (1...count).map { i in
-            let freq = pow(10, logLow + step * Double(i))
-            // Interpolate initial gain from target curve
+        // 1 bell: place in the middle (log space)
+        if count == 1 {
+            let freq = pow(10, (logLow + logHigh) / 2)
             let gain = linearInterpolate(x: freq, xValues: targetFrequencies, yValues: targetGains)
-            return (freq: freq, gain: gain, q: 1.0)
+            return [(freq: freq, gain: gain, q: 1.0)]
         }
+
+        // 2+ bells: place first at lowFreq, last at highFreq, rest evenly between
+        var bells: [(freq: Double, gain: Double, q: Double)] = []
+
+        for i in 0..<count {
+            let freq: Double
+            if i == 0 {
+                freq = lowFreq
+            } else if i == count - 1 {
+                freq = highFreq
+            } else {
+                // Distribute remaining bells evenly between first and last
+                let t = Double(i) / Double(count - 1)
+                freq = pow(10, logLow + t * (logHigh - logLow))
+            }
+            let gain = linearInterpolate(x: freq, xValues: targetFrequencies, yValues: targetGains)
+            bells.append((freq: freq, gain: gain, q: 1.0))
+        }
+
+        return bells
     }
 }

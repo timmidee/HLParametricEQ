@@ -93,6 +93,7 @@ struct OptimizationSettings: Codable, Equatable {
     var compensationMethod: CompensationMethod
     var maxFiltersLeft: Int                    // 4-20, typically 8
     var maxFiltersRight: Int
+    var maxFiltersAge: Int
     // var strategy: FilterReductionStrategy
     var frequencyRatios: FrequencyRatios   // For frequency_aware method
 
@@ -100,6 +101,7 @@ struct OptimizationSettings: Codable, Equatable {
         compensationMethod: .frequencyAware,
         maxFiltersLeft: 5,
         maxFiltersRight: 5,
+        maxFiltersAge: 8,
         // strategy: .smooth,
         frequencyRatios: .default
     )
@@ -111,6 +113,7 @@ struct Audiogram: Codable, Identifiable {
     var name: String
     var leftEar: EarData
     var rightEar: EarData?
+    var ageEar: EarData
     var settings: OptimizationSettings
     var createdAt: Date
     var modifiedAt: Date
@@ -131,6 +134,8 @@ struct Audiogram: Codable, Identifiable {
         self.settings = settings
         self.createdAt = createdAt
         self.modifiedAt = modifiedAt
+        let ageAudiogram = ISO7029.getAudiogram(age: 40, gender: .female, includeEHF: true)
+        self.ageEar = EarData(frequencies: ageAudiogram.frequencies, thresholdsDBHL: ageAudiogram.thresholdDeviation)
     }
 
     /// Create a new empty audiogram
@@ -153,6 +158,7 @@ struct Audiogram: Codable, Identifiable {
 enum Ear: String, CaseIterable, Identifiable {
     case left
     case right
+    case stereo
 
     var id: String { rawValue }
 
@@ -160,6 +166,7 @@ enum Ear: String, CaseIterable, Identifiable {
         switch self {
         case .left: return "Left"
         case .right: return "Right"
+        case .stereo: return "Stereo"
         }
     }
 }

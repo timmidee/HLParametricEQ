@@ -12,14 +12,11 @@ struct SettingsView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text("Settings")
-                .font(.headline)
 
             // Compensation method
             VStack(alignment: .leading, spacing: 4) {
                 Text("Compensation Method")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
+                    .font(.headline)
 
                 Picker("Method", selection: $viewModel.audiogram.settings.compensationMethod) {
                     ForEach(CompensationMethod.allCases) { method in

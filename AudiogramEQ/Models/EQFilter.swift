@@ -8,13 +8,25 @@
 import Foundation
 import SwiftUI
 
+/// Q factor bounds for different filter types
+enum QBounds {
+    static let bellMin: Double = 0.5
+    static let shelfMin: Double = 0.1
+    static let max: Double = 5.0
+
+    /// Get minimum Q for a filter type
+    static func minQ(for filterType: FilterType) -> Double {
+        filterType == .bell ? bellMin : shelfMin
+    }
+}
+
 /// A single parametric EQ filter
 struct EQFilter: Identifiable, Codable, Equatable {
     let id: UUID
     var filterType: FilterType
     var frequency: Double       // Hz (20-22000)
     var gainDB: Double          // dB (-25 to +25)
-    var qFactor: Double         // Q (0.5-5.0)
+    var qFactor: Double         // Q (shelfMin-max for shelves, bellMin-max for bells)
     var isEnabled: Bool
     var colorIndex: Int         // For consistent chart colors
 
@@ -31,7 +43,7 @@ struct EQFilter: Identifiable, Codable, Equatable {
         self.filterType = filterType
         self.frequency = BiquadMath.clampFrequency(frequency)
         self.gainDB = gainDB
-        self.qFactor = max(0.5, min(5.0, qFactor))
+        self.qFactor = max(QBounds.minQ(for: filterType), min(QBounds.max, qFactor))
         self.isEnabled = isEnabled
         self.colorIndex = colorIndex
     }
